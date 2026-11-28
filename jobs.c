@@ -264,7 +264,6 @@ int s_newjob(int s, struct msg *m)
     p->passed = 0;
     p->num_slots = p->cpus_unspecified ? max_slots : m->u.newjob.num_slots;
     p->num_gpus = m->u.newjob.num_gpus;
-    line_up(p);
     p->pid = 0;
     p->kill_requested = 0;
     p->should_keep_finished = p->state != HOLDING_CLIENT;
@@ -289,6 +288,8 @@ int s_newjob(int s, struct msg *m)
         free(log_dir);
     }
 
+    /* Only a job that is let in takes a place in the line. */
+    if (p->state == QUEUED) line_up(p);
     return p->jobid;
 disconnected:
     free(log_dir);

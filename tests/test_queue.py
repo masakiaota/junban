@@ -733,6 +733,29 @@ class QueueTests(unittest.TestCase):
                 q.release(name)
                 self.assertEqual(p.wait(timeout=3), 0)
 
+    def test_gpu_job_that_is_turned_away_passes_no_one(self):
+        with Queue(4) as q:
+            def limited_fds():
+                soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+            self.assertEqual(q.call("ls", preexec_fn=limited_fds)[0], 1)
+            q.start("r")
+            q.pids("r")
+            # With RLIMIT_NOFILE=64 the queue admits 51 jobs.
+            for i in range(50):
+                q.popen("run", "-c", 1, PY, WORKER, "event", "never-" + str(i))
+            q.wait_rows(51)
+            self.own_failure(q.call("run", "-c", 1, "-g", 1, PY, WORKER, "event", "overflow"),
+                             "queue full")
+            self.assertEqual(q.call("kill", 50)[0], 0)
+            q.wait_rows(50)
+            # The job turned away took no place, so it used up no one's turn:
+            # the next GPU job lines up ahead of the first waiting job.
+            q.popen("run", "-c", 1, "-g", 1, PY, WORKER, "event", "g")
+            queued = [i for i, state in q.wait_rows(51) if state == "queued"]
+            self.assertGreater(queued[0], 50)
+            self.assertEqual(queued[1:3], [1, 2])
+
     def test_cpu_job_runs_beside_gpu_jobs_that_keep_waiting(self):
         with Queue(4) as q:
             r = q.start("r")
