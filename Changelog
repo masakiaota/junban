@@ -6,6 +6,23 @@ agent-readable listings and wait notifications, a terminal watch view, and macOS
 idle-sleep prevention. Removed the old command-line interface and obsolete
 packaging, output capture, mail, dependencies, and queue-reordering features.
 
+v0.5.0 (required estimates and slack-based scheduling):
+ - --estimate (-e) is now required for junban run, so every job has a finite
+   expected duration in scheduling plans. Rough magnitudes such as -e 10m or
+   -e 1h are enough; estimates never kill overrun jobs.
+ - Replaced EASY backfilling with queue-wide slack-based backfilling. Every
+   waiting job (including jobs started without -c, which keep all-CPU
+   exclusivity while running) allows later jobs to backfill as long as total
+   delayed time stays within 20% of its estimate.
+ - GPU jobs are planned ahead of waiting CPU jobs they can run beside without
+   mutating arrival order on enqueue, taking turns with the CPU job right
+   behind them. Killed or rejected GPU jobs leave no side effects.
+ - Overrun running jobs are projected to end 1 minute later, then 15, 30, 60
+   minutes later and so on, and the server wakes at those deadlines without
+   consuming anyone's slack.
+ - Live upgrade and wire protocol remain compatible with 0.4.0 (delayed and
+   gpu_passed start fresh in the server).
+
 v0.4.0 (live upgrade):
  - After junban is upgraded, the running server switches to the new
    junban the next time any junban command connects. It notices that the

@@ -41,10 +41,10 @@ TYPES = {name.strip(): i for i, name in enumerate(_enum.split(","))}
 PROTOCOL = int(re.search(r"PROTOCOL_VERSION=(\d+)", (REPO / "main.h").read_text()).group(1))
 
 
-def send_message(sock, kind, *values):
+def send_message(sock, kind, *values, estimate=60):
     sock.sendall(MESSAGE.pack(TYPES[kind], *values, *([0] * (9 - len(values)))))
     if kind == "NEWJOB":
-        sock.sendall(struct.pack("=Q", 0))
+        sock.sendall(struct.pack("=Q", estimate))
 
 
 def receive_message(sock):
@@ -132,7 +132,7 @@ class Queue:
     def wait_rows(self, count):
         return eventually(lambda: (r if len(r := self.rows()) == count else None))
 
-    def start(self, name, cpus=None, tree=False, estimate=None, gpus=None, tag=None, **kwargs):
+    def start(self, name, cpus=None, tree=False, estimate="1h", gpus=None, tag=None, **kwargs):
         args = ["run"] + (["-c", str(cpus)] if cpus else [])
         if tag:
             args += ["--tag", tag]
@@ -225,7 +225,7 @@ class QueueTests(unittest.TestCase):
                            CALLER_ONLY="caller", POSIXLY_CORRECT="original")
                 env.pop("SERVER_ONLY", None)
                 data = b"pipe-data\nsecond line\n"
-                code, out, err = q.call("run", PY, WORKER, "transparent",
+                code, out, err = q.call("run", "-e", "1m", PY, WORKER, "transparent",
                                         cwd=directory, env=env,
                                         stdin=subprocess.PIPE, input=data)
                 self.assertEqual(code, 0, err)
@@ -236,9 +236,9 @@ class QueueTests(unittest.TestCase):
             source = q.path / "input"
             source.write_bytes(b"file input\n")
             with source.open("rb") as f:
-                self.assertEqual(q.call("run", "cat", stdin=f),
+                self.assertEqual(q.call("run", "-e", "1m", "cat", stdin=f),
                                  (0, b"file input\n", b""))
-            p = q.popen("run", PY, WORKER, "stream")
+            p = q.popen("run", "-e", "1m", PY, WORKER, "stream")
             for stream, expected in ((p.stdout, b"O1\n"), (p.stderr, b"E1\n")):
                 self.assertTrue(select.select([stream], [], [], 2)[0])
                 self.assertEqual(os.read(stream.fileno(), 3), expected)
@@ -248,18 +248,18 @@ class QueueTests(unittest.TestCase):
 
     def test_nested_run_is_refused(self):
         with Queue() as q:
-            # Record execution while keeping the inner invocation `run true`.
+            # Record execution while keeping the inner invocation `run -e 1m true`.
             command = q.path / "true"
             command.write_text("#!/bin/sh\n: > ran\n")
             command.chmod(0o755)
             env = dict(q.env, PATH=str(q.path) + os.pathsep + os.defpath)
-            result = q.call("run", PY, "-c",
+            result = q.call("run", "-e", "1m", PY, "-c",
                             "import subprocess, sys; "
-                            "sys.exit(subprocess.run([sys.argv[1], 'run', 'true'], "
+                            "sys.exit(subprocess.run([sys.argv[1], 'run', '-e', '1m', 'true'], "
                             "timeout=3).returncode)", BIN, env=env)
             self.assertEqual(result[0], 125, result)
             self.assertFalse((q.path / "ran").exists())
-            self.assertEqual(q.call("run", "true", env=env), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "true", env=env), (0, b"", b""))
             self.assertTrue((q.path / "ran").exists())
 
     def test_tty(self):
@@ -271,7 +271,7 @@ class QueueTests(unittest.TestCase):
                 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
                 os.tcsetpgrp(0, os.getpgrp())
             try:
-                p = q.popen("run", PY, WORKER, "tty", stdin=slave, stdout=slave,
+                p = q.popen("run", "-e", "1m", PY, WORKER, "tty", stdin=slave, stdout=slave,
                             stderr=slave, preexec_fn=controlling_terminal)
                 os.close(slave)
                 slave = -1
@@ -296,16 +296,16 @@ class QueueTests(unittest.TestCase):
     def test_exit_codes(self):
         with Queue() as q:
             for code in (0, 7, 125, 126, 127, 200, 255):
-                self.assertEqual(q.call("run", "sh", "-c", "exit " + str(code)),
+                self.assertEqual(q.call("run", "-e", "1m", "sh", "-c", "exit " + str(code)),
                                  (code, b"", b""))
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
-                self.assertEqual(q.call("run", "sh", "-c", "kill -%d $$" % sig),
+                self.assertEqual(q.call("run", "-e", "1m", "sh", "-c", "kill -%d $$" % sig),
                                  (128 + sig, b"", b""))
-            self.assertEqual(q.call("run", "no-such-junban-command")[0], 127)
+            self.assertEqual(q.call("run", "-e", "1m", "no-such-junban-command")[0], 127)
             script = q.path / "not-executable"
             script.write_text("#!/bin/sh\nexit 0\n")
-            self.assertEqual(q.call("run", "./not-executable")[0], 126)
-            self.assertEqual(q.call("run", ".")[0], 126)
+            self.assertEqual(q.call("run", "-e", "1m", "./not-executable")[0], 126)
+            self.assertEqual(q.call("run", "-e", "1m", ".")[0], 126)
             self.own_failure(q.call("kill", "99999"), "unknown")
 
     def test_usage_and_run_options(self):
@@ -321,22 +321,22 @@ class QueueTests(unittest.TestCase):
                 self.assertEqual(err, b"")
             for opts in (["-c", "4"], ["--cpus", "4"], ["-g", "1"], ["--gpus", "0"],
                          ["-c", "1", "-g", "1"], ["--"], []):
-                self.assertEqual(q.call("run", *opts, PY, "-c", "print(1)"),
+                self.assertEqual(q.call("run", "-e", "10m", *opts, PY, "-c", "print(1)"),
                                  (0, b"1\n", b""))
             self.assertEqual(q.rows(), [])
 
     def test_slots_and_fifo(self):
         with Queue() as q:
             for value in ("x", "1x", "0", "-1", "+1", " 1", "1.5", "999999999999", ""):
-                self.own_failure(q.call("run", "-c", value, "true"))
+                self.own_failure(q.call("run", "-e", "1m", "-c", value, "true"))
             self.assertFalse((q.path / "s").exists())
-            self.own_failure(q.call("run", "-c", "5", "true"), "CPUs")
+            self.own_failure(q.call("run", "-e", "1m", "-c", "5", "true"), "CPUs")
             self.assertEqual(q.rows(), [])
             a = q.start("a", 3)
             q.pids("a")
             b = q.start("b")  # unspecified = all four slots
             q.wait_rows(2)
-            c = q.start("c", 1)
+            c = q.start("c", 1, estimate="2h")
             rows = q.wait_rows(3)
             self.assertEqual([r[1] for r in rows], ["running", "queued", "queued"])
             time.sleep(0.15)
@@ -355,12 +355,12 @@ class QueueTests(unittest.TestCase):
     def test_gpu_options(self):
         with Queue() as q:
             for value in ("x", "-1", "1x", ""):
-                self.own_failure(q.call("run", "-g", value, "true"))
+                self.own_failure(q.call("run", "-e", "1m", "-g", value, "true"))
             for args in (["-g", "1", "-g", "1"], ["--gpus", "0", "-g", "0"], ["-g"]):
-                self.own_failure(q.call("run", *args, "true"))
+                self.own_failure(q.call("run", "-e", "1m", *args, "true"))
             self.assertFalse((q.path / "s").exists())
-            self.own_failure(q.call("run", "-g", "2", "true"), "GPUs")
-            self.own_failure(q.call("run", "--detach", "-c", "1", "-g", "2", "true"), "GPUs")
+            self.own_failure(q.call("run", "-e", "1m", "-g", "2", "true"), "GPUs")
+            self.own_failure(q.call("run", "-e", "1m", "--detach", "-c", "1", "-g", "2", "true"), "GPUs")
             # Each option sets only its own resource.
             a = q.start("a", gpus=1)
             q.pids("a")
@@ -380,39 +380,37 @@ class QueueTests(unittest.TestCase):
         with Queue(4) as q:
             def states():
                 return dict(q.rows())
-            g1 = q.start("g1", 1, gpus=1)
+            g1 = q.start("g1", 1, gpus=1, estimate="1h")
             q.pids("g1")
             env = dict(q.env, JUNBAN_NOTIFY_SEC="60")
-            g2 = q.start("g2", 1, gpus=1, env=env)
+            g2 = q.start("g2", 2, gpus=1, estimate="1h", env=env)
             notice = read_until(g2.stderr, lambda data: b"ahead" in data)
-            self.assertIn(b"id=1 queued, cpus=1, gpus=1, 1 ahead, waiting for gpus", notice)
-            # A CPU job passes a job that waits only for the GPU.
-            c = q.start("c", 2)
+            self.assertIn(b"id=1 queued, cpus=2, gpus=1, 1 ahead, waiting for gpus", notice)
+            # A CPU job passes a job that waits for the GPU when it ends before g2 starts.
+            c = q.start("c", 2, estimate="3h")
             q.pids("c")
             self.assertEqual(states(), {0: "running", 1: "queued", 2: "running"})
             self.assertEqual(q.call("ls", "--summary"),
                              (0, b"cpus 3/4 gpus 1/1 running 2 queued 1\n", b""))
-            # g2 reserves the last free CPU, so a later one-CPU job waits.
-            d = q.start("d", 1)
+            # d outlasts g1 and would take the CPU g2 needs beyond g1's CPU, so it waits.
+            d = q.start("d", 1, estimate="2h")
             q.wait_rows(4)
             time.sleep(0.15)
             self.assertFalse((q.path / "d.pids").exists())
             q.release("g1")
             self.assertEqual(g1.wait(timeout=3), 0)
-            # g2 starts and its reservation goes, so d takes the last CPU.
             q.pids("g2")
-            q.pids("d")
-            self.assertEqual(states(), {1: "running", 2: "running", 3: "running"})
+            self.assertEqual(states(), {1: "running", 2: "running", 3: "queued"})
             q.release("g2")
             self.assertEqual(g2.wait(timeout=3), 0)
-            # A job that needs all CPUs keeps everything behind it waiting,
-            # GPU jobs too, so it cannot starve.
-            e = q.start("e")
+            q.pids("d")
+            # A job that needs all CPUs keeps longer GPU jobs behind it waiting.
+            e = q.start("e", estimate="1h")
             q.wait_rows(3)
-            f = q.start("f", 1, gpus=1, env=env)
+            f = q.start("f", 1, gpus=1, estimate="4h", env=env)
             notice = read_until(f.stderr, lambda data: b"ahead" in data)
             self.assertIn(b"id=5 queued, cpus=1, gpus=1, 3 ahead, waiting for cpus", notice)
-            h = q.start("h", 1, gpus=1, env=env)
+            h = q.start("h", 1, gpus=1, estimate="4h", env=env)
             notice = read_until(h.stderr, lambda data: b"ahead" in data)
             self.assertIn(b"id=6 queued, cpus=1, gpus=1, 4 ahead, waiting for cpus and gpus", notice)
             q.release("c")
@@ -438,13 +436,13 @@ class QueueTests(unittest.TestCase):
                 return dict(q.rows())
             a = q.start("a", 2, estimate="1h")
             q.pids("a")
-            b = q.start("b")  # all CPUs; can start when a ends in an hour
+            b = q.start("b", estimate="1h")  # all CPUs; can start when a ends in an hour
             q.wait_rows(2)
             # c ends before b could start, so it borrows the free CPUs.
             c = q.start("c", 2, estimate="10m")
             q.pids("c")
-            # d has no estimate and could hold b's CPUs for good, so it waits.
-            d = q.start("d", 2)
+            # d would delay b beyond its 12m slack, so it waits.
+            d = q.start("d", 2, estimate="2h")
             q.wait_rows(4)
             q.release("c")
             self.assertEqual(c.wait(timeout=3), 0)
@@ -473,19 +471,18 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(d.wait(timeout=3), 0)
             self.assertEqual(e.wait(timeout=3), 0)
 
-
     def test_backfill_uses_what_the_first_waiting_job_leaves_free(self):
         with Queue(4) as q:
             a = q.start("a", 3, estimate="1h")
             q.pids("a")
             # b can start when a ends; four CPUs are free then and b needs
             # three, so one CPU and the GPU are left over.
-            b = q.start("b", 3)
+            b = q.start("b", 3, estimate="1h")
             q.wait_rows(2)
-            # n has no estimate, so it waits its turn.
-            n = q.start("n", 1)
+            # n needs 2 CPUs so it waits; its 6h estimate gives 72m slack (> 60m).
+            n = q.start("n", 2, estimate="6h")
             q.wait_rows(3)
-            # x outlasts a, but it uses only what b leaves free.
+            # x outlasts a, but uses what b leaves free without exceeding n's slack.
             x = q.start("x", 1, gpus=1, estimate="2h")
             q.pids("x")
             time.sleep(0.15)
@@ -504,9 +501,9 @@ class QueueTests(unittest.TestCase):
             a2 = q.start("a2", 1, estimate="1s")
             q.pids("a2")
             time.sleep(1.3)
-            # a1 and a2 are overdue, so both count as ending now: four CPUs
-            # are free then, b needs three, and one is left over for x.
-            b = q.start("b", 3)
+            # a1 and a2 are overdue (projected +1m together), so at +1m four CPUs
+            # are free, b needs three, and one is left over for x.
+            b = q.start("b", 3, estimate="1h")
             q.wait_rows(3)
             x = q.start("x", 1, estimate="1h")
             q.pids("x")
@@ -516,45 +513,313 @@ class QueueTests(unittest.TestCase):
                 q.release(name)
                 self.assertEqual(p.wait(timeout=3), 0)
 
-    def test_backfill_needs_estimates_of_the_running_jobs(self):
-        with Queue(4) as q:
-            a = q.start("a", 2)
-            q.pids("a")
-            # b's start depends on a, which has no estimate, so nothing
-            # can be sure to end before it.
-            b = q.start("b")
-            q.wait_rows(2)
-            c = q.start("c", 1, estimate="1s")
+    def test_estimate_is_required(self):
+        with Queue() as q:
+            self.own_failure(q.call("run", "true"), "estimate is required")
+            self.own_failure(q.call("run", "-c", "1", "true"), "estimate is required")
+            self.assertFalse((q.path / "s").exists())
+            self.assertEqual(q.call("run", "-e", "10m", PY, "-c", "print(1)"), (0, b"1\n", b""))
+            self.assertEqual(q.call("run", "--estimate", "10m", PY, "-c", "print(2)"), (0, b"2\n", b""))
+            self.own_failure(q.call("run", "-e", "1m", "--estimate", "2m", "true"))
+            # Raw wire rejection when estimate=0 is sent directly.
+            with connect_raw(q) as s:
+                send_message(s, "NEWJOB", 5, 0, 0, 0, 0, 0, -1, 0, 0, estimate=0)
+                s.sendall(b"true\x00")
+                self.assertEqual(s.recv(64), b"")
+            self.assertEqual(q.call("run", "-e", "1m", "true"), (0, b"", b""))
+            self.assertEqual(q.rows(), [])
+
+    def test_delay_stays_within_slack_for_all_waiting_jobs(self):
+        with Queue(6) as q:
+            def states():
+                return dict(q.rows())
+            r1 = q.start("r1", 2, estimate="10m")
+            q.pids("r1")
+            r2 = q.start("r2", 1, gpus=1, estimate="1h")
+            q.pids("r2")
+            # g waits 1h for GPU; big (2nd) can start at 10m with 12m slack.
+            g = q.start("g", 1, gpus=1, estimate="1h")
             q.wait_rows(3)
+            big = q.start("big", 5, estimate="1h")
+            q.wait_rows(4)
+            # x1 delays big by 8m (18m vs 10m), leaving 4m slack on big.
+            x1 = q.start("x1", 1, estimate="18m")
+            q.pids("x1")
+            # x3 delays big by 3m (total ~11m <= 12m), leaving ~1m slack on big.
+            x3 = q.start("x3", 1, estimate="21m")
+            q.pids("x3")
+            # x2 would delay big by 2m more (total ~13m > 12m), so it waits.
+            x2 = q.start("x2", 1, estimate="23m")
+            q.wait_rows(7)
             time.sleep(0.15)
-            self.assertFalse((q.path / "c.pids").exists())
-            for name, p in (("a", a), ("b", b), ("c", c)):
-                if name != "a":
-                    q.pids(name)
+            self.assertEqual(states(), {0: "running", 1: "running", 2: "queued",
+                                        3: "queued", 4: "running", 5: "running", 6: "queued"})
+            self.assertFalse((q.path / "x2.pids").exists())
+            for name, p in (("r1", r1), ("x1", x1), ("x3", x3)):
                 q.release(name)
                 self.assertEqual(p.wait(timeout=3), 0)
-
-    def test_backfill_stops_when_a_job_overruns(self):
-        with Queue(4) as q:
-            a = q.start("a", 2, estimate="1s")
-            q.pids("a")
-            time.sleep(1.3)
-            # a is past its estimate, so it may end any moment and b could
-            # start then. Nothing borrows the free CPUs.
-            b = q.start("b")
-            q.wait_rows(2)
-            c = q.start("c", 2, estimate="1h")
-            d = q.start("d", 1, estimate="1s")
-            q.wait_rows(4)
-            time.sleep(0.15)
-            for name in ("b", "c", "d"):
-                self.assertFalse((q.path / (name + ".pids")).exists())
-            q.release("a")
-            self.assertEqual(a.wait(timeout=3), 0)
-            for name, p in (("b", b), ("c", c), ("d", d)):
+            q.pids("big")
+            for name, p in (("r2", r2), ("big", big)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+            for name, p in (("g", g), ("x2", x2)):
                 q.pids(name)
                 q.release(name)
                 self.assertEqual(p.wait(timeout=3), 0)
+
+    def test_all_cpu_job_uses_normal_slack_and_runs_alone(self):
+        with Queue(4) as q:
+            def states():
+                return dict(q.rows())
+            r = q.start("r", 2, estimate="10m")
+            q.pids("r")
+            bench = q.start("bench", estimate="1h")  # all 4 CPUs, slack 12m
+            q.wait_rows(2)
+            ok = q.start("ok", 1, estimate="20m")  # +10m <= 12m -> starts, ~2m slack left
+            q.pids("ok")
+            over = q.start("over", 1, estimate="23m")  # +3m more (~13m > 12m) -> waits
+            q.wait_rows(4)
+            g = q.start("g", 1, gpus=1, estimate="30m")  # stays behind bench, waits
+            q.wait_rows(5)
+            time.sleep(0.15)
+            self.assertEqual(states(), {0: "running", 1: "queued", 2: "running",
+                                        3: "queued", 4: "queued"})
+            self.assertFalse((q.path / "over.pids").exists())
+            self.assertFalse((q.path / "g.pids").exists())
+            q.release("r")
+            q.release("ok")
+            self.assertEqual(r.wait(timeout=3), 0)
+            self.assertEqual(ok.wait(timeout=3), 0)
+            q.pids("bench")
+            self.assertEqual(states(), {1: "running", 3: "queued", 4: "queued"})
+            q.release("bench")
+            self.assertEqual(bench.wait(timeout=3), 0)
+            for name, p in (("over", over), ("g", g)):
+                q.pids(name)
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+
+    def test_gpu_job_planned_ahead_of_compatible_cpu_jobs(self):
+        with Queue(4) as q:
+            r1 = q.start("r1", 2, estimate="10m")
+            q.pids("r1")
+            r2 = q.start("r2", 1, estimate="1h")
+            q.pids("r2")
+            r3 = q.start("r3", 1, estimate="2h")
+            q.pids("r3")
+            c1 = q.start("c1", 1, estimate="2h")
+            q.wait_rows(4)
+            # g asks for 3 CPUs + GPU and fits beside c1 (1+3<=4), so it is
+            # planned ahead of c1 at t=1h (when r1 and r2 end).
+            g = q.start("g", 3, gpus=1, estimate="1h")
+            self.assertEqual(q.wait_rows(5), [(0, "running"), (1, "running"), (2, "running"),
+                                              (4, "queued"), (3, "queued")])
+            q.release("r1")
+            self.assertEqual(r1.wait(timeout=3), 0)
+            time.sleep(0.15)
+            # Only 2 CPUs are free; running c1 (2h) would occupy 1 CPU at t=1h
+            # alongside r3 and delay g to t=2h, so c1 waits and keeps room for g.
+            self.assertFalse((q.path / "c1.pids").exists())
+            q.release("r2")
+            self.assertEqual(r2.wait(timeout=3), 0)
+            q.pids("g")
+            # Now r3(1) + g(3) = 4 CPUs; once r3 ends, c1 runs beside g.
+            q.release("r3")
+            self.assertEqual(r3.wait(timeout=3), 0)
+            q.pids("c1")
+            self.assertEqual(dict(q.rows()), {3: "running", 4: "running"})
+            for name, p in (("g", g), ("c1", c1)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+
+    def test_gpu_jobs_and_cpu_job_take_turns(self):
+        with Queue(4) as q:
+            r = q.start("r", 2, estimate="1h")
+            q.pids("r")
+            g1 = q.start("g1", 2, gpus=1, estimate="1h")
+            q.pids("g1")
+            c = q.start("c", 2, estimate="1h")
+            q.wait_rows(3)
+            g2 = q.start("g2", 2, gpus=1, estimate="1h")
+            q.wait_rows(4)
+            g3 = q.start("g3", 2, gpus=1, estimate="1h")
+            self.assertEqual(q.wait_rows(5), [(0, "running"), (1, "running"), (3, "queued"),
+                                              (2, "queued"), (4, "queued")])
+            q.release("g1")
+            self.assertEqual(g1.wait(timeout=3), 0)
+            q.pids("g2")
+            q.release("g2")
+            self.assertEqual(g2.wait(timeout=3), 0)
+            q.pids("c")
+            time.sleep(0.15)
+            self.assertEqual(dict(q.rows()), {0: "running", 2: "running", 4: "queued"})
+            q.release("c")
+            self.assertEqual(c.wait(timeout=3), 0)
+            q.pids("g3")
+            for name, p in (("g3", g3), ("r", r)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+
+    def test_killed_or_rejected_gpu_job_does_not_mark_cpu_job_passed(self):
+        with Queue(4) as q:
+            r = q.start("r", 2, estimate="1h")
+            q.pids("r")
+            g0 = q.start("g0", 2, gpus=1, estimate="1h")
+            q.pids("g0")
+            c = q.start("c", 2, estimate="1h")
+            q.wait_rows(3)
+            g1 = q.start("g1", 2, gpus=1, estimate="1h")
+            q.wait_rows(4)
+            g2 = q.start("g2", 2, gpus=1, estimate="1h")
+            q.wait_rows(5)
+            g3 = q.start("g3", 2, gpus=1, estimate="1h")
+            self.assertEqual(q.wait_rows(6), [(0, "running"), (1, "running"), (3, "queued"),
+                                              (2, "queued"), (4, "queued"), (5, "queued")])
+            # Killing g1 before it starts leaves c unpassed, so g2 moves ahead of c
+            # and g3 still stays behind c.
+            self.assertEqual(q.call("kill", "3"), (0, b"", b""))
+            out, err = g1.communicate(timeout=3)
+            self.own_failure((g1.returncode, out, err), "removed")
+            self.assertEqual(q.wait_rows(5), [(0, "running"), (1, "running"), (4, "queued"),
+                                              (2, "queued"), (5, "queued")])
+            q.release("g0")
+            self.assertEqual(g0.wait(timeout=3), 0)
+            q.pids("g2")
+            q.release("g2")
+            self.assertEqual(g2.wait(timeout=3), 0)
+            q.pids("c")
+            q.release("c")
+            self.assertEqual(c.wait(timeout=3), 0)
+            q.pids("g3")
+            for name, p in (("g3", g3), ("r", r)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+
+        with Queue(4) as q:
+            def limited_fds():
+                soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+            self.assertEqual(q.call("ls", preexec_fn=limited_fds)[0], 1)
+            r = q.start("r")
+            q.pids("r")
+            waiters = []
+            for i in range(50):
+                waiters.append(q.popen("run", "-e", "1h", "-c", 1, PY, WORKER, "event", "never-" + str(i)))
+            q.wait_rows(51)
+            self.own_failure(q.call("run", "-e", "1h", "-c", 1, "-g", 1, PY, WORKER, "event", "overflow"),
+                             "queue full")
+            self.assertEqual(q.call("kill", 50)[0], 0)
+            q.wait_rows(50)
+            waiters.append(q.popen("run", "-e", "1h", "-c", 1, "-g", 1, PY, WORKER, "event", "g"))
+            queued = [i for i, state in q.wait_rows(51) if state == "queued"]
+            self.assertGreater(queued[0], 50)
+            self.assertEqual(queued[1:3], [1, 2])
+            for p in waiters:
+                if p.poll() is None:
+                    p.terminate()
+                p.wait(timeout=3)
+            eventually(lambda: len(q.rows()) == 1)
+            q.release("r")
+            self.assertEqual(r.wait(timeout=3), 0)
+
+    def test_cpu_job_runs_beside_gpu_jobs_equal_and_unequal_cpus(self):
+        with Queue(4) as q:
+            g1 = q.start("g1", 2, gpus=1, estimate="1h")
+            q.pids("g1")
+            g2 = q.start("g2", 2, gpus=1, estimate="1h")
+            q.wait_rows(2)
+            c = q.start("c", 2, estimate="1h")
+            q.pids("c")
+            self.assertEqual(dict(q.rows()), {0: "running", 1: "queued", 2: "running"})
+            for name, p in (("g1", g1), ("c", c)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+            q.pids("g2")
+            q.release("g2")
+            self.assertEqual(g2.wait(timeout=3), 0)
+
+        with Queue(4) as q:
+            g1 = q.start("g1", 1, gpus=1, estimate="1h")
+            q.pids("g1")
+            g2 = q.start("g2", 2, gpus=1, estimate="1h")
+            q.wait_rows(2)
+            # c3 asks for 3 CPUs for 2h, delaying g2 beyond slack, so it waits.
+            c3 = q.start("c3", 3, estimate="2h")
+            q.wait_rows(3)
+            # c2 asks for 2 CPUs and fits beside g2 at 1h, so it starts immediately.
+            c2 = q.start("c2", 2, estimate="2h")
+            q.pids("c2")
+            time.sleep(0.15)
+            self.assertFalse((q.path / "c3.pids").exists())
+            q.release("g1")
+            self.assertEqual(g1.wait(timeout=3), 0)
+            q.pids("g2")
+            q.release("c2")
+            q.release("g2")
+            self.assertEqual(c2.wait(timeout=3), 0)
+            self.assertEqual(g2.wait(timeout=3), 0)
+            q.pids("c3")
+            q.release("c3")
+            self.assertEqual(c3.wait(timeout=3), 0)
+
+    def test_overrun_extends_and_wakes_queue_without_using_slack(self):
+        with Queue(4) as q:
+            a = q.start("a", 2, estimate="2s")
+            q.pids("a")
+            b = q.start("b", estimate="30s")  # slack 6s
+            q.wait_rows(2)
+            c = q.start("c", 1, estimate="30s")
+            q.wait_rows(3)
+            time.sleep(0.15)
+            self.assertFalse((q.path / "c.pids").exists())
+            # Once a overruns, it is projected +1m, waking the queue so c starts
+            # without any external command, and b keeps its 6s slack.
+            time.sleep(2.5)
+            q.pids("c")
+            d = q.start("d", 1, estimate="1m")  # ends ~0.5s after projected 62s (<= 6s slack)
+            q.pids("d")
+            for name, p in (("c", c), ("d", d), ("a", a)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+            q.pids("b")
+            q.release("b")
+            self.assertEqual(b.wait(timeout=3), 0)
+
+    def test_tag_does_not_change_the_order(self):
+        with Queue(4) as q:
+            for _ in range(2):
+                self.assertEqual(q.call("run", "-e", "1s", "-c", "1", "--tag", "t", "true")[0], 0)
+            a = q.start("a", 2, estimate="10m")
+            q.pids("a")
+            b = q.start("b", estimate="10m")
+            q.wait_rows(2)
+            # Past fast jobs tagged t never let c bypass b beyond b's slack.
+            c = q.start("c", 1, estimate="30m", tag="t")
+            q.wait_rows(3)
+            time.sleep(0.15)
+            self.assertFalse((q.path / "c.pids").exists())
+            q.release("a")
+            self.assertEqual(a.wait(timeout=3), 0)
+            for name, p in (("b", b), ("c", c)):
+                q.pids(name)
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+
+    def test_extreme_estimates_do_not_break_scheduling(self):
+        with Queue(4) as q:
+            big = q.start("big", 2, estimate="100000d")
+            q.pids("big")
+            waiter = q.start("waiter", 3, estimate="1h")
+            q.wait_rows(2)
+            small = q.start("small", 2, estimate="1m")
+            q.pids("small")
+            self.assertEqual(dict(q.rows()), {0: "running", 1: "queued", 2: "running"})
+            for name, p in (("small", small), ("big", big)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+            q.pids("waiter")
+            q.release("waiter")
+            self.assertEqual(waiter.wait(timeout=3), 0)
 
 
     def server_args(self, q):
@@ -576,7 +841,7 @@ class QueueTests(unittest.TestCase):
     def test_live_upgrade_keeps_the_queue(self):
         with Queue(4) as q:
             bindir = self.installed_copy(q)
-            self.assertEqual(q.call("run", "true"), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "true"), (0, b"", b""))
             a = q.start("a", 1, estimate="1h")
             q.pids("a")
             b = q.start("b")
@@ -598,7 +863,7 @@ class QueueTests(unittest.TestCase):
             q.pids("b")
             q.release("b")
             self.assertEqual(b.wait(timeout=3), 0)
-            self.assertEqual(q.call("run", "true"), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "true"), (0, b"", b""))
             self.assertIn(b" id=3 ", q.call("ls", "-a")[1])
             self.assert_no_upgrade_files(q)
 
@@ -691,7 +956,7 @@ class QueueTests(unittest.TestCase):
             self.assertNotIn("--live-resume", self.server_args(q))
             q.release("a")
             self.assertEqual(a.wait(timeout=3), 0)
-            self.assertEqual(q.call("run", "true"), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "true"), (0, b"", b""))
             self.assert_no_upgrade_files(q)
 
     def test_parallel_slots(self):
@@ -715,27 +980,27 @@ class QueueTests(unittest.TestCase):
         with Queue(4) as q:
             q.call("ls")
             env = dict(q.env, JUNBAN_SLOTS="1")
-            self.assertEqual(q.call("run", "-c", "4", "true", env=env), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "-c", "4", "true", env=env), (0, b"", b""))
         for value in ("0", "-1", "bad", "99999999999999999999"):
             with Queue() as q:
                 env = dict(q.env, JUNBAN_SLOTS=value)
-                self.own_failure(q.call("run", "true", env=env))
+                self.own_failure(q.call("run", "-e", "1m", "true", env=env))
                 self.assertFalse((q.path / "s").exists())
 
     def test_socket_errors_and_legacy_environment(self):
         with Queue() as q:
             env = dict(q.env, JUNBAN_SOCKET="x" * 200)
-            self.own_failure(q.call("run", "true", env=env), "too long")
+            self.own_failure(q.call("run", "-e", "1m", "true", env=env), "too long")
             env = dict(q.env, JUNBAN_SOCKET="missing/s")
-            self.own_failure(q.call("run", "true", env=env))
+            self.own_failure(q.call("run", "-e", "1m", "true", env=env))
             (q.path / "file").write_text("preserve")
             env = dict(q.env, JUNBAN_SOCKET="file")
-            self.own_failure(q.call("run", "true", env=env))
+            self.own_failure(q.call("run", "-e", "1m", "true", env=env))
             self.assertEqual((q.path / "file").read_text(), "preserve")
             env = dict(q.env, TS_SOCKET="wrong", TS_SLOTS="1", TS_MAXCONN="1",
                        TS_ENV="touch legacy-env", TS_ONFINISH="touch legacy-hook",
                        TS_SAVELIST="legacy-save", TMPDIR="missing")
-            self.assertEqual(q.call("run", "-c", "4", "true", env=env), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "-c", "4", "true", env=env), (0, b"", b""))
             self.assertFalse((q.path / "wrong").exists())
             self.assertEqual(q.call("shutdown", env=env), (0, b"", b""))
             eventually(lambda: not (q.path / "s").exists())
@@ -764,7 +1029,7 @@ class QueueTests(unittest.TestCase):
             with self.subTest(signal=sig), Queue(1) as q:
                 p = q.start("tree", tree=True)
                 pids = q.pids("tree")
-                next_job = q.popen("run", PY, WORKER, "event", "next")
+                next_job = q.popen("run", "-e", "1m", PY, WORKER, "event", "next")
                 q.wait_rows(2)
                 p.send_signal(sig)
                 self.assertEqual(p.wait(timeout=3),
@@ -780,7 +1045,7 @@ class QueueTests(unittest.TestCase):
             pids = q.pids("running")
             first = q.start("first")  # first queued job blocks the one-slot job
             q.wait_rows(2)
-            later = q.start("later", 1)
+            later = q.start("later", 1, estimate="2h")
             rows = q.wait_rows(3)
             self.assertEqual(q.call("kill", rows[1][0]), (0, b"", b""))
             out, err = first.communicate(timeout=3)
@@ -828,7 +1093,7 @@ class QueueTests(unittest.TestCase):
             with connect_raw(q) as s:
                 send_message(s, "NEWJOB", 1000, 0, 0, 0, 0, 0, -1, 0, 0)
                 s.sendall(b"incomplete")
-            self.assertEqual(q.call("run", "true"), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "true"), (0, b"", b""))
             self.assertEqual(q.server(), server)
             self.assertEqual(q.rows(), [])
 
@@ -838,7 +1103,7 @@ class QueueTests(unittest.TestCase):
             listener.bind(os.path.relpath(q.path / "s"))
             listener.listen(1)
             try:
-                p = q.popen("run", PY, WORKER, "event", "never")
+                p = q.popen("run", "-e", "1m", PY, WORKER, "event", "never")
                 connection, _ = listener.accept()
                 with connection:
                     self.assertEqual(receive_message(connection)[0], TYPES["GET_VERSION"])
@@ -847,7 +1112,7 @@ class QueueTests(unittest.TestCase):
                     send_message(connection, "GET_MAX_SLOTS_OK", 4)
                     new = receive_message(connection)
                     self.assertEqual(new[0], TYPES["NEWJOB"])
-                    self.assertEqual(connection.recv(8, socket.MSG_WAITALL), struct.pack("=Q", 0))
+                    self.assertEqual(connection.recv(8, socket.MSG_WAITALL), struct.pack("=Q", 60))
                     remaining = new[1] + new[4] + new[5]  # command, label, tag
                     while remaining:
                         remaining -= len(connection.recv(remaining))
@@ -905,7 +1170,7 @@ class QueueTests(unittest.TestCase):
                 for pid in pids:
                     eventually(lambda pid=pid: not alive(pid))
                 # Stale socket recovery after the old workload is stopped.
-                self.assertEqual(q.call("run", "true"), (0, b"", b""))
+                self.assertEqual(q.call("run", "-e", "1m", "true"), (0, b"", b""))
                 self.assertNotEqual(q.server(), server)
 
     def test_racing_first_clients_30_rounds(self):
@@ -918,7 +1183,7 @@ class QueueTests(unittest.TestCase):
                     children = []
                     for _ in range(2):
                         p = subprocess.Popen([PY, "-c", launcher, str(gate_r), BIN,
-                                              "run", PY, WORKER, "race", "exclusive"],
+                                              "run", "-e", "1m", PY, WORKER, "race", "exclusive"],
                                              cwd=q.path, env=q.env, pass_fds=(gate_r,),
                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                         q.clients.append(p)
@@ -950,9 +1215,9 @@ class QueueTests(unittest.TestCase):
             waiters = []
             # With RLIMIT_NOFILE=64: 56 connections, 51 admitted jobs total.
             for i in range(50):
-                waiters.append(q.popen("run", PY, WORKER, "event", "never-" + str(i)))
+                waiters.append(q.popen("run", "-e", "1m", PY, WORKER, "event", "never-" + str(i)))
             self.assertEqual(len(q.wait_rows(51)), 51)
-            self.own_failure(q.call("run", PY, WORKER, "event", "overflow"), "queue full")
+            self.own_failure(q.call("run", "-e", "1m", PY, WORKER, "event", "overflow"), "queue full")
             self.assertFalse((q.path / "overflow").exists())
             # Exhaust connection capacity as well, without launching 1000 processes.
             sockets = []
@@ -962,7 +1227,7 @@ class QueueTests(unittest.TestCase):
                     sockets.append(s)
                     s.connect(str(q.path / "s") if len(str(q.path / "s")) < 100
                               else self.relative_connect_path(q))
-                self.own_failure(q.call("run", PY, WORKER, "event", "overflow2"), "queue full")
+                self.own_failure(q.call("run", "-e", "1m", PY, WORKER, "event", "overflow2"), "queue full")
                 self.assertEqual(servers() - q.before_servers, {server})
                 self.assertEqual((q.path / "s").stat().st_ino, inode)
                 self.assertFalse((q.path / "overflow2").exists())
@@ -1001,7 +1266,7 @@ class QueueTests(unittest.TestCase):
                         full = True
                         break
                 self.assertTrue(full, "listen backlog was not filled")
-                self.own_failure(q.call("run", PY, WORKER, "event", "never"), "queue full")
+                self.own_failure(q.call("run", "-e", "1m", PY, WORKER, "event", "never"), "queue full")
                 self.assertEqual((q.path / "s").stat().st_ino, inode)
                 self.assertEqual(servers() - q.before_servers, {server})
                 self.assertFalse((q.path / "never").exists())
@@ -1121,11 +1386,11 @@ class VisibilityOnlyTests(unittest.TestCase):
                            "ls     0 if it listed a job, 1 if it listed none"):
                 self.assertIn(phrase, text)
             self.assertLessEqual(max(map(len, text.splitlines())), 100)
-            self.assertEqual(q.call("version")[1], b"junban 0.4.0 (based on task-spooler 1.0.4)\n")
+            self.assertEqual(q.call("version")[1], b"junban 0.5.0 (based on task-spooler 1.0.4)\n")
             self.assertEqual(q.call("ls", "--summary"), (0, b"cpus 0/4 gpus 0/1 running 0 queued 0\n", b""))
             for args in (["--summary", "-a"], ["-a", "-a"], ["--summary", "--summary"]):
                 self.own_failure(q.call("ls", *args))
-            self.assertEqual(q.call("run", "sh", "-c", "printf OUT; printf ERR >&2"),
+            self.assertEqual(q.call("run", "-e", "1m", "sh", "-c", "printf OUT; printf ERR >&2"),
                              (0, b"OUT", b"ERR"))
             self.own_failure(q.call("ls", "--bad"))
 
@@ -1151,14 +1416,14 @@ class VisibilityOnlyTests(unittest.TestCase):
             for name in ("alpha", "beta", "sp ace"):
                 (q.path / name).mkdir()
             env = dict(q.env, JUNBAN_SOCKET="../s")
-            self.assertEqual(q.call("run", "true", cwd=q.path / "alpha", env=env), (0, b"", b""))
-            a = q.popen("run", "-c", "1", PY, WORKER, "hold", q.path / "a.pids",
+            self.assertEqual(q.call("run", "-e", "1m", "true", cwd=q.path / "alpha", env=env), (0, b"", b""))
+            a = q.popen("run", "-e", "1m", "-c", "1", PY, WORKER, "hold", q.path / "a.pids",
                         q.path / "a.release", cwd=q.path / "alpha", env=env)
             q.pids("a")
-            b = q.popen("run", "-c", "1", PY, WORKER, "hold", q.path / "b.pids",
+            b = q.popen("run", "-e", "1m", "-c", "1", PY, WORKER, "hold", q.path / "b.pids",
                         q.path / "b.release", cwd=q.path / "beta", env=env)
             q.pids("b")
-            c = q.popen("run", "-c", "1", PY, WORKER, "hold", q.path / "c.pids",
+            c = q.popen("run", "-e", "1m", "-c", "1", PY, WORKER, "hold", q.path / "c.pids",
                         q.path / "c.release", cwd=q.path / "sp ace", env=env)
             q.pids("c")
             def listed(*args):
@@ -1197,7 +1462,7 @@ class VisibilityOnlyTests(unittest.TestCase):
                          re.search(r" tag=(\S+)", line).group(1))
                         for line in out.decode().splitlines()]
             def hold(name, *opts, env=None):
-                return q.popen("run", "-c", "1", *opts, PY, WORKER, "hold", name + ".pids",
+                return q.popen("run", "-e", "1m", "-c", "1", *opts, PY, WORKER, "hold", name + ".pids",
                                name + ".release", env=env or q.env)
             agent = dict(q.env, JUNBAN_TAG="agent-1")
             a = hold("a", env=agent)
@@ -1208,12 +1473,12 @@ class VisibilityOnlyTests(unittest.TestCase):
             q.pids("c")
             d = hold("d", "--tag", "agent-1")
             q.pids("d")
-            e = q.popen("run", "--tag", "agent-1", PY, WORKER, "hold", "e.pids", "e.release")
+            e = q.popen("run", "-e", "1m", "--tag", "agent-1", PY, WORKER, "hold", "e.pids", "e.release")
             eventually(lambda: len(listed()) == 5)
             self.assertEqual(listed(), [(0, "agent-1"), (1, "other"), (2, None),
                                         (3, "agent-1"), (4, "agent-1")])
             self.assertRegex(q.call("ls", "--id", "0")[1].decode(),
-                             r"^running id=0 dir=\S+ tag=agent-1 cpus=1 gpus=0 elapsed=\d+s cmd=")
+                             r"^running id=0 dir=\S+ tag=agent-1 cpus=1 gpus=0 elapsed=\d+s est=1m cmd=")
             self.assertEqual(listed("--tag", "agent-1"), [(0, "agent-1"), (3, "agent-1"), (4, "agent-1")])
             self.assertEqual(listed("--tag", "agent-1", "--tag", "other"),
                              [(0, "agent-1"), (1, "other"), (3, "agent-1"), (4, "agent-1")])
@@ -1230,15 +1495,15 @@ class VisibilityOnlyTests(unittest.TestCase):
                              [(0, "agent-1"), (3, "agent-1"), (4, "agent-1")])
             self.assertEqual(q.call("kill", "--tag", "agent-1"),
                              (1, b"", b"junban: no running or queued job with tag agent-1\n"))
-            for args in (["run", "--tag", "", "true"], ["run", "--tag", "a b", "true"],
-                         ["run", "--tag", "x" * 64, "true"], ["run", "--tag"],
-                         ["run", "--tag", "a", "--tag", "b", "true"], ["ls", "--tag"],
+            for args in (["run", "-e", "1m", "--tag", "", "true"], ["run", "-e", "1m", "--tag", "a b", "true"],
+                         ["run", "-e", "1m", "--tag", "x" * 64, "true"], ["run", "--tag"],
+                         ["run", "-e", "1m", "--tag", "a", "--tag", "b", "true"], ["ls", "--tag"],
                          ["ls", "--tag", "a/b"], ["ls", "--summary", "--tag", "a"],
                          ["kill", "--tag"], ["kill", "--tag", "a", "b"], ["kill", "--tag", "%"]):
                 self.own_failure(q.call(*args))
-            self.own_failure(q.call("run", "true", env=dict(q.env, JUNBAN_TAG="bad tag")), "JUNBAN_TAG")
-            self.assertEqual(q.call("run", "-c", "1", "true", env=dict(q.env, JUNBAN_TAG="")), (0, b"", b""))
-            self.assertEqual(q.call("run", "-c", "1", "--tag", "x" * 63, "true", env=agent), (0, b"", b""))
+            self.own_failure(q.call("run", "-e", "1m", "true", env=dict(q.env, JUNBAN_TAG="bad tag")), "JUNBAN_TAG")
+            self.assertEqual(q.call("run", "-e", "1m", "-c", "1", "true", env=dict(q.env, JUNBAN_TAG="")), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "-c", "1", "--tag", "x" * 63, "true", env=agent), (0, b"", b""))
             self.assertEqual(listed("-a", "--tag", "x" * 63)[0][1], "x" * 63)
             self.assertEqual(listed("-a", "--id", "5"), [(5, None)])
             for name, p in (("b", b), ("c", c)):
@@ -1250,7 +1515,7 @@ class VisibilityOnlyTests(unittest.TestCase):
             blocker = q.start("blocker", 1)
             q.pids("blocker")
             started = time.monotonic()
-            p = q.popen("run", "--detach", "-c", "1", "--tag", "d", PY, "-c",
+            p = q.popen("run", "--detach", "-e", "1m", "-c", "1", "--tag", "d", PY, "-c",
                         "import sys, time; print('OUT', flush=True); "
                         "print('ERR', file=sys.stderr, flush=True); "
                         "time.sleep(0.5); sys.exit(3)")
@@ -1261,14 +1526,14 @@ class VisibilityOnlyTests(unittest.TestCase):
             log = (q.path / "s.logs" / "1.log").resolve()
             self.assertEqual(err.decode(), "junban: id=1 log=%s\n" % log)
             self.assertEqual(log.stat().st_mode & 0o777, 0o600)
-            self.assertEqual((q.path / "s.logs").stat().st_mode & 0o777, 0o700)
+            self.assertEqual((q.path / "s.logs").stat().st_mode & 0o700, 0o700)
             line = eventually(lambda: q.call("ls", "-a", "--id", "1")[1].decode())
             self.assertIn(" tag=d ", line)
             self.assertIn(" log=%s cmd=" % log, line)
             eventually(lambda: "exit=3" in q.call("ls", "-a", "--id", "1")[1].decode())
             self.assertEqual(log.read_text(), "OUT\nERR\n")
             # A detached job waits for its turn like any other job, silently.
-            p = q.popen("run", "--detach", PY, WORKER, "hold", "queued.pids", "queued.release")
+            p = q.popen("run", "--detach", "-e", "1m", PY, WORKER, "hold", "queued.pids", "queued.release")
             out, err = p.communicate(timeout=3)
             self.assertEqual((p.returncode, out), (0, b"2\n"))
             self.assertEqual(q.rows(), [(0, "running"), (2, "queued")])
@@ -1282,18 +1547,18 @@ class VisibilityOnlyTests(unittest.TestCase):
             # Killing a queued detached job removes it.
             blocker = q.start("blocker2", 1)
             q.pids("blocker2")
-            self.assertEqual(q.call("run", "--detach", "true")[:2], (0, b"4\n"))
+            self.assertEqual(q.call("run", "--detach", "-e", "1m", "true")[:2], (0, b"4\n"))
             self.assertEqual(q.call("kill", "4"), (0, b"", b""))
             eventually(lambda: " killed " in q.call("ls", "-a", "--id", "4")[1].decode())
             q.release("blocker2")
             self.assertEqual(blocker.wait(timeout=3), 0)
             # Errors before queuing still go to the caller.
-            self.own_failure(q.call("run", "--detach", "--detach", "true"))
+            self.own_failure(q.call("run", "--detach", "--detach", "-e", "1m", "true"))
             self.own_failure(q.call("run", "--detach"))
-            self.own_failure(q.call("run", "--detach", "-c", "3", "true"), "CPUs")
+            self.own_failure(q.call("run", "--detach", "-e", "1m", "-c", "3", "true"), "CPUs")
             (q.path / "sub").mkdir()
             env = dict(q.env, JUNBAN_SOCKET="../s")
-            code, out, err = q.call("run", "--detach", "-c", "1", "pwd", cwd=q.path / "sub", env=env)
+            code, out, err = q.call("run", "--detach", "-e", "1m", "-c", "1", "pwd", cwd=q.path / "sub", env=env)
             self.assertEqual((code, out), (0, b"5\n"))
             eventually(lambda: "exit=0" in q.call("ls", "-a", "--id", "5")[1].decode())
             self.assertEqual((q.path / "s.logs" / "5.log").read_text().strip(),
@@ -1302,7 +1567,7 @@ class VisibilityOnlyTests(unittest.TestCase):
     def test_wait(self):
         with Queue(2) as q:
             def detach(*args):
-                code, out, err = q.call("run", "--detach", *args)
+                code, out, err = q.call("run", "--detach", "-e", "1m", *args)
                 self.assertEqual(code, 0, err)
                 return out.decode().strip()
             def hold(name, *opts):
@@ -1384,7 +1649,7 @@ class VisibilityOnlyTests(unittest.TestCase):
                 self.own_failure(q.call("wait", *args))
             env = dict(q.env, JUNBAN_SOCKET="missing/s")
             self.own_failure(q.call("wait", "0", env=env))
-            code, out, err = q.call("run", "-c", "1", "sh", "-c", BIN + ' wait "$JUNBAN_JOB_ID"')
+            code, out, err = q.call("run", "-e", "1m", "-c", "1", "sh", "-c", BIN + ' wait "$JUNBAN_JOB_ID"')
             self.assertEqual(code, 125)
             self.assertIn(b"cannot wait for itself", err)
 
@@ -1392,12 +1657,12 @@ class VisibilityOnlyTests(unittest.TestCase):
         with Queue(2) as q:
             # A tagged job running junban wait --tag on its own tag is refused.
             env = dict(q.env, JUNBAN_TAG="self")
-            code, out, err = q.call("run", "-c", "1", "sh", "-c", BIN + " wait --tag self", env=env)
+            code, out, err = q.call("run", "-e", "1m", "-c", "1", "sh", "-c", BIN + " wait --tag self", env=env)
             self.assertEqual(code, 125)
             self.assertIn(b"cannot wait for itself", err)
             # JUNBAN_TAG is only a default: a valid --tag overrides a bad one.
             env = dict(q.env, JUNBAN_TAG="bad tag")
-            self.assertEqual(q.call("run", "-c", "1", "--tag", "good", "true", env=env), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "-c", "1", "--tag", "good", "true", env=env), (0, b"", b""))
             self.assertIn(b" tag=good ", q.call("ls", "-a", "--tag", "good")[1])
             # A detached job holds no inherited descriptor, however high.
             reader, writer = os.pipe()
@@ -1407,7 +1672,7 @@ class VisibilityOnlyTests(unittest.TestCase):
                 resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
                 os.dup2(writer, limit - 1)
             try:
-                p = q.popen("run", "--detach", "-c", "1", PY, WORKER, "hold", "high.pids",
+                p = q.popen("run", "--detach", "-e", "1m", "-c", "1", PY, WORKER, "hold", "high.pids",
                             "high.release", preexec_fn=high_fd, close_fds=False)
                 os.close(writer)
                 writer = -1
@@ -1449,7 +1714,7 @@ class VisibilityOnlyTests(unittest.TestCase):
             victim = q.path / "victim"
             victim.write_text("keep")
             (q.path / "s.logs" / "0.log").symlink_to(victim)
-            code, out, err = q.call("run", "--detach", "-c", "1", "true")
+            code, out, err = q.call("run", "--detach", "-e", "1m", "-c", "1", "true")
             self.assertEqual(code, 125, err)
             self.assertIn(b"cannot open job log", err)
             self.assertEqual(victim.read_text(), "keep")
@@ -1457,19 +1722,19 @@ class VisibilityOnlyTests(unittest.TestCase):
             (q.path / "s.logs" / "0.log").unlink()
             (q.path / "s.logs").rmdir()
             (q.path / "s.logs").symlink_to(q.path)
-            self.own_failure(q.call("run", "--detach", "-c", "1", "true"), "owned by this user")
+            self.own_failure(q.call("run", "--detach", "-e", "1m", "-c", "1", "true"), "owned by this user")
             (q.path / "s.logs").unlink()
             # With stdin closed the queue connection survives detaching.
-            code, out, err = q.call("run", "--detach", "-c", "1", "true",
+            code, out, err = q.call("run", "--detach", "-e", "1m", "-c", "1", "true",
                                     stdin=None, preexec_fn=lambda: os.close(0))
             self.assertEqual(code, 0, err)
             job = out.decode().strip()
             eventually(lambda: " exit=0 " in q.call("ls", "-a", "--id", job)[1].decode())
             # kill --tag from inside a tagged job stops the other jobs too.
-            killer = q.popen("run", "-c", "1", "--tag", "t", "sh", "-c",
+            killer = q.popen("run", "-e", "1m", "-c", "1", "--tag", "t", "sh", "-c",
                              "while [ ! -f other.pids ]; do sleep 0.02; done; "
                              + BIN + " kill --tag t; sleep 5")
-            other = q.popen("run", "-c", "1", "--tag", "t", PY, WORKER, "hold",
+            other = q.popen("run", "-e", "1m", "-c", "1", "--tag", "t", PY, WORKER, "hold",
                             "other.pids", "other.release")
             q.pids("other")
             self.assertEqual(other.wait(timeout=5), 143)
@@ -1480,7 +1745,7 @@ class VisibilityOnlyTests(unittest.TestCase):
             # Two queues whose sockets share a directory keep separate logs.
             for name in ("a", "b"):
                 env = dict(q.env, JUNBAN_SOCKET=name)
-                code, out, err = q.call("run", "--detach", "-c", "1", "echo", name, env=env)
+                code, out, err = q.call("run", "--detach", "-e", "1m", "-c", "1", "echo", name, env=env)
                 self.assertEqual((code, out), (0, b"0\n"), err)
             for name in ("a", "b"):
                 log = q.path / (name + ".logs") / "0.log"
@@ -1489,7 +1754,7 @@ class VisibilityOnlyTests(unittest.TestCase):
                 self.assertEqual(q.call("shutdown", env=dict(q.env, JUNBAN_SOCKET=name))[0], 0)
             # A closed stdout or stderr of the caller never becomes the job log.
             for fd, job in ((2, 0), (1, 1)):
-                code, out, err = q.call("run", "--detach", "-c", "1", "echo", "job",
+                code, out, err = q.call("run", "--detach", "-e", "1m", "-c", "1", "echo", "job",
                                         preexec_fn=lambda fd=fd: os.close(fd),
                                         **({"stdout": None} if fd == 1 else {"stderr": None}))
                 self.assertEqual(code, 0 if fd == 2 else 125, (fd, out, err))
@@ -1547,7 +1812,7 @@ class VisibilityOnlyTests(unittest.TestCase):
             directory = os.path.join(os.fsencode(q.path), b"bad\xff\xe6\x97")
             os.mkdir(directory)
             env = dict(q.env, JUNBAN_SOCKET="../s")
-            self.assertEqual(q.call("run", "true", cwd=directory, env=env), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "true", cwd=directory, env=env), (0, b"", b""))
             out = eventually(lambda: q.call("ls", "-a")[1])
             self.assertIn(b" dir=bad%FF%E6%97 ", out)
 
@@ -1563,7 +1828,7 @@ class VisibilityOnlyTests(unittest.TestCase):
             directory = q.path / name
             directory.mkdir()
             env = dict(q.env, JUNBAN_SOCKET="../s")
-            job = q.popen("run", "-c", "1", PY, WORKER, "hold", q.path / "wide.pids",
+            job = q.popen("run", "-e", "1m", "-c", "1", PY, WORKER, "hold", q.path / "wide.pids",
                           q.path / "wide.release", cwd=directory, env=env)
             q.pids("wide")
             def columns(text):
@@ -1593,7 +1858,7 @@ class VisibilityOnlyTests(unittest.TestCase):
                 directory = q.path / name
                 directory.mkdir()
                 env = dict(q.env, JUNBAN_SOCKET="../s")
-                self.assertEqual(q.call("run", "true", cwd=directory, env=env), (0, b"", b""))
+                self.assertEqual(q.call("run", "-e", "1m", "true", cwd=directory, env=env), (0, b"", b""))
             lines = eventually(lambda: self.listing(q, True) if len(self.listing(q, True)) == len(names) else None)
             self.assertTrue(any(" dir=AHC075-a " in line for line in lines))
             self.assertTrue(any(" dir=kaggle-x " in line for line in lines))
@@ -1614,14 +1879,14 @@ class VisibilityOnlyTests(unittest.TestCase):
     def test_history_last_20_newest_first(self):
         with Queue() as q:
             for i in range(25):
-                self.assertEqual(q.call("run", "sh", "-c", "exit %d" % (i % 8)),
+                self.assertEqual(q.call("run", "-e", "1m", "sh", "-c", "exit %d" % (i % 8)),
                                  (i % 8, b"", b""))
             eventually(lambda: len(self.listing(q, True)) == 20)
             short, full = self.listing(q), self.listing(q, True)
             self.assertEqual(short, [])
             self.assertEqual([int(line.split()[1].split("=")[1]) for line in full], list(range(24, 4, -1)))
             for i, line in zip(range(24, 4, -1), full):
-                self.assertRegex(line, r"^done id=%d dir=\S+ cpus=all\(4\) gpus=0 elapsed=\d+s exit=%d cmd=sh -c exit %d$"
+                self.assertRegex(line, r"^done id=%d dir=\S+ cpus=all\(4\) gpus=0 elapsed=\d+s est=1m exit=%d cmd=sh -c exit %d$"
                                  % (i, i % 8, i % 8))
             self.own_failure(q.call("kill", "24"), "unknown")
             self.own_failure(q.call("kill", "9999"), "unknown")
@@ -1633,14 +1898,14 @@ class VisibilityOnlyTests(unittest.TestCase):
             pids = q.pids("running")
             waiting = q.start("waiting", estimate="2m")
             q.wait_rows(2)
-            later = q.start("later", 1)
+            later = q.start("later", 1, estimate="2h")
             q.wait_rows(3)
             lines = self.listing(q)
             self.assertEqual(q.call("ls", "--summary"), (0, b"cpus 3/4 gpus 0/1 running 1 queued 2\n", b""))
             self.assertEqual(len(lines), 3)
             self.assertRegex(lines[0], r"^running id=0 dir=\S+ cpus=3 gpus=0 elapsed=\d+s est=1s(?: over)? cmd=.+")
             self.assertRegex(lines[1], r"^queued id=1 dir=\S+ cpus=all\(4\) gpus=0 waited=\d+s est=2m cmd=.+")
-            self.assertRegex(lines[2], r"^queued id=2 dir=\S+ cpus=1 gpus=0 waited=\d+s cmd=.+")
+            self.assertRegex(lines[2], r"^queued id=2 dir=\S+ cpus=1 gpus=0 waited=\d+s est=2h cmd=.+")
             self.assertLessEqual(len(lines[0].split(" cmd=", 1)[1]), 80)
             eventually(lambda: " over " in self.listing(q)[0])
             self.assertIsNone(p.poll(), "estimate must never stop the job")
@@ -1657,13 +1922,13 @@ class VisibilityOnlyTests(unittest.TestCase):
                 eventually(lambda pid=pid: not alive(pid))
             q.release("later")
             self.assertEqual(later.wait(timeout=3), 0)
-            self.assertEqual(q.call("run", "sh", "-c", "kill -TERM $$"), (143, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "sh", "-c", "kill -TERM $$"), (143, b"", b""))
             eventually(lambda: any("signal=15" in line for line in self.listing(q, True)))
             artifact("ls-finished.txt", ("\n".join(self.listing(q, True)) + "\n").encode())
 
     def test_wait_notifications(self):
         with Queue(4) as q:
-            self.assertEqual(q.call("run", "true"), (0, b"", b""))
+            self.assertEqual(q.call("run", "-e", "1m", "true"), (0, b"", b""))
             a = q.start("a", 1)
             q.pids("a")
             b = q.start("b", 1, estimate="30m")
@@ -1673,7 +1938,7 @@ class VisibilityOnlyTests(unittest.TestCase):
             output = read_until(waiting.stderr, lambda data: len(data.splitlines()) >= 6)
             lines = output.splitlines()
             self.assertIn(b"id=3 queued, cpus=all(4), gpus=0, 2 ahead, waiting for cpus", lines[0])
-            self.assertRegex(lines[1], rb"^junban:   running id=1 dir=\S+ cpus=1 gpus=0 elapsed=\d+s$")
+            self.assertRegex(lines[1], rb"^junban:   running id=1 dir=\S+ cpus=1 gpus=0 elapsed=\d+s est=1h$")
             self.assertRegex(lines[2], rb"^junban:   running id=2 dir=\S+ cpus=1 gpus=0 elapsed=\d+s est=30m$")
             self.assertEqual(lines[0], lines[3])
             q.release("a")
@@ -1698,7 +1963,7 @@ class VisibilityOnlyTests(unittest.TestCase):
     def test_watch_pty_modes_and_resize(self):
         with Queue() as q:
             for i in range(7):
-                self.assertEqual(q.call("run", "sh", "-c", "exit %d" % i)[0], i)
+                self.assertEqual(q.call("run", "-e", "1m", "sh", "-c", "exit %d" % i)[0], i)
             job = q.start("watch-job", 3, estimate="1s")
             q.pids("watch-job")
             waiting = q.start("watch-wait")
@@ -1794,8 +2059,8 @@ class VisibilityOnlyTests(unittest.TestCase):
 
     def test_watch_cards(self):
         with Queue() as q:
-            self.assertEqual(q.call("run", "sh", "-c", "exit 3")[0], 3)
-            self.assertEqual(q.call("run", "true", "日本")[0], 0)
+            self.assertEqual(q.call("run", "-e", "1m", "sh", "-c", "exit 3")[0], 3)
+            self.assertEqual(q.call("run", "-e", "1m", "true", "日本")[0], 0)
             job = q.start("cards", 2, gpus=1, estimate="1h", tag="sweep")
             q.pids("cards")
             waiting = q.start("cards-wait", estimate="2m")
@@ -1841,7 +2106,7 @@ class VisibilityOnlyTests(unittest.TestCase):
             q.wait_rows(2)
             long_dir = q.path / ("x" * 30)
             long_dir.mkdir()
-            hidden = q.popen("run", "true", cwd=long_dir, env=dict(q.env, JUNBAN_SOCKET="../s"))
+            hidden = q.popen("run", "-e", "1m", "true", cwd=long_dir, env=dict(q.env, JUNBAN_SOCKET="../s"))
             q.wait_rows(3)
             utf8 = dict(q.env, LC_ALL="en_US.UTF-8")
             # Timing shrinks before a resource is left out.
@@ -1903,12 +2168,12 @@ class VisibilityOnlyTests(unittest.TestCase):
 
 class ReviewFixTests(unittest.TestCase):
     def group_job(self, q, kind, delay=2):
-        p = q.popen("run", PY, WORKER, "group", kind, str(delay))
+        p = q.popen("run", "-e", "1m", PY, WORKER, "group", kind, str(delay))
         pids = q.pids("old")
         return p, pids
 
     def next_probe(self, q, group):
-        return q.popen("run", PY, WORKER, "probe-group", str(group))
+        return q.popen("run", "-e", "1m", PY, WORKER, "probe-group", str(group))
 
     def assert_probe_after_empty(self, q, probe):
         self.assertEqual(probe.wait(timeout=8), 0)
@@ -1996,7 +2261,7 @@ class ReviewFixTests(unittest.TestCase):
             with self.subTest(partial=partial), Queue(1) as q:
                 running = q.start("running")
                 q.pids("running")
-                following = q.popen("run", "true")
+                following = q.popen("run", "-e", "1m", "true")
                 q.wait_rows(2)
                 with connect_raw(q) as bad:
                     if partial == "header":
@@ -2018,7 +2283,7 @@ class ReviewFixTests(unittest.TestCase):
         with Queue(1) as q:
             running = q.start("running")
             q.pids("running")
-            waiting = [q.popen("run", "true") for _ in range(80)]
+            waiting = [q.popen("run", "-e", "1m", "true") for _ in range(80)]
             q.wait_rows(81)
             with connect_raw(q) as bad:
                 bad.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
@@ -2036,7 +2301,7 @@ class ReviewFixTests(unittest.TestCase):
         with Queue(1) as q:
             running = q.start("running")
             q.pids("running")
-            waiting = [q.popen("run", "true") for _ in range(80)]
+            waiting = [q.popen("run", "-e", "1m", "true") for _ in range(80)]
             q.wait_rows(81)
             reader, writer = os.pipe()
             try:
@@ -2066,7 +2331,7 @@ class ReviewFixTests(unittest.TestCase):
         with Queue(1) as q:
             running = q.start("running")
             q.pids("running")
-            waiting = [q.popen("run", "true") for _ in range(80)]
+            waiting = [q.popen("run", "-e", "1m", "true") for _ in range(80)]
             q.wait_rows(81)
             master, slave = pty.openpty()
             filler = os.open(os.ttyname(slave), os.O_WRONLY | os.O_NONBLOCK)

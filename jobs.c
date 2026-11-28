@@ -12,6 +12,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <signal.h>
+#include <math.h>
 #include "main.h"
 
 /* Slot accounting. junban treats the GPU as one device a job uses alone;
@@ -27,7 +28,9 @@ static struct Job *first_finished_job = 0;
 static int jobids = 0;
 int max_jobs;
 
-static int schedule(const struct Job *stop, int *short_cpus, int *short_gpus);
+static int build_order(struct Job ***out);
+static void shortage(const struct Job *job, struct Job *const *order, int nq,
+                     int *ahead, int *short_cpus, int *short_gpus);
 
 
 static void send_list_line(int s, const char * str)
@@ -127,13 +130,15 @@ static void send_view(int socket, const struct Job *job)
 
 void s_snapshot(int socket, int all)
 {
-    struct Job *p, *finished[20];
+    struct Job *p, **order = NULL, *finished[20];
     struct msg end = {0};
-    int count = 0, limit = all ? 20 : 5;
+    int nq, count = 0, limit = all ? 20 : 5;
     for (p = firstjob; p; p = p->next)
         if (p->state == RUNNING) send_view(socket, p);
-    for (p = firstjob; p; p = p->next)
-        if (p->state == QUEUED) send_view(socket, p);
+    nq = build_order(&order);
+    for (int i = 0; i < nq; ++i)
+        send_view(socket, order[i]);
+    free(order);
     /* Listings show only the newest 20 of the kept results. */
     for (p = first_finished_job; p; p = p->next)
         finished[count++ % 20] = p;
@@ -148,14 +153,15 @@ void s_snapshot(int socket, int all)
 
 void s_wait_notice(int socket, int jobid)
 {
-    struct Job *job = findjob(jobid), *p;
+    struct Job *job = findjob(jobid), *p, **order = NULL;
     struct msg end = {0};
     char line[512], timing[128], cpus[32];
     struct Job_view queued;
-    int ahead = 0, short_cpus = 0, short_gpus = 0;
+    int nq, ahead = 0, short_cpus = 0, short_gpus = 0;
     if (!job || job->state != QUEUED || job->kill_requested) return;
-    for (p = firstjob; p && p != job; p = p->next) ++ahead;
-    schedule(job, &short_cpus, &short_gpus);
+    nq = build_order(&order);
+    shortage(job, order, nq, &ahead, &short_cpus, &short_gpus);
+    free(order);
     job_view(job, &queued);
     view_cpus(&queued, cpus, sizeof(cpus));
     snprintf(line, sizeof(line), "id=%d queued, cpus=%s, gpus=%d, %d ahead, waiting for %s\n",
@@ -233,6 +239,10 @@ int s_newjob(int s, struct msg *m)
     p->client_lost = 0;
     p->finish_pending = p->stop_kill_sent = 0;
     p->stop_deadline = 0;
+    p->delayed = 0;
+    p->planned = 0;
+    p->late = 0;
+    p->gpu_passed = 0;
     p->num_slots = p->cpus_unspecified ? max_slots : m->u.newjob.num_slots;
     p->num_gpus = m->u.newjob.num_gpus;
     p->pid = 0;
@@ -242,7 +252,8 @@ int s_newjob(int s, struct msg *m)
     p->tag = 0;
     p->log = 0;
 
-    if (recv_bytes(s, (char *)&p->estimate, sizeof(p->estimate)) != (int)sizeof(p->estimate))
+    if (recv_bytes(s, (char *)&p->estimate, sizeof(p->estimate)) != (int)sizeof(p->estimate) ||
+        !p->estimate)
         goto disconnected;
 
     if (!recv_string(s, m->u.newjob.command_size, &p->command) ||
@@ -271,116 +282,247 @@ disconnected:
     return -1;
 }
 
-/* A running job with an estimate: when it ends and what it gives back. */
-struct End {
+/* Scheduling.
+ *
+ * Every job declares an estimate (--estimate / -e). Waiting jobs keep their
+ * arrival order in firstjob; build_order() computes the planned queue order
+ * without mutating firstjob, placing each GPU job ahead of waiting CPU jobs
+ * that can run beside it unless a job was already passed by a started GPU
+ * job (or in this pass) or lacks remaining CPUs.
+ *
+ * All waiting jobs (including jobs started without -c) have slack equal to a
+ * fifth of their estimate. A later job in the planned order may start now
+ * only if doing so delays no waiting job past its remaining slack. */
+
+#define SLACK_SHARE 0.2
+#define MAX_PLAN_DURATION 1e12
+
+/* When next_run_job last looked at the jobs. */
+static double looked_at = 0;
+
+struct Step {
     double at;
     int cpus, gpus;
 };
 
-static int end_order(const void *a, const void *b)
+struct Plan {
+    struct Step *step;
+    int n, cap;
+};
+
+/* Cap durations so start + run never loses 1-second resolution in double. */
+static double job_length(const struct Job *job)
 {
-    double x = ((const struct End *)a)->at, y = ((const struct End *)b)->at;
-    return (x > y) - (x < y);
+    double len = job->estimate ? (double)job->estimate : 60.0;
+    return len > MAX_PLAN_DURATION ? MAX_PLAN_DURATION : len;
 }
 
-/* When job could start by the estimates of the running jobs: the earliest
- * end after which its CPUs and GPUs are free. A job past its estimate
- * counts as ending now. -1 if a job without an estimate must end first.
- * *extra_cpus and *extra_gpus get what job leaves free at that time. */
-static double start_time(const struct Job *job, double now, int *extra_cpus, int *extra_gpus)
+static double slack(const struct Job *job)
 {
-    int cpus = max_slots - busy_slots, gpus = max_gpus - busy_gpus, n = 0, i;
-    double at = now;
-    struct End *ends;
-    struct Job *p;
+    return SLACK_SHARE * job_length(job);
+}
+
+/* When a running job is expected to end. Most overruns are short, so a job
+ * past its estimate is expected a minute later, then 15, 30, 60 minutes
+ * later and so on (Tsafrir, Etsion and Feitelson, 2007). */
+static double expected_end(const struct Job *job, double now)
+{
+    double end = job->started_at + job_length(job), more = 60;
+    for (; end <= now; more = more == 60 ? 900 : more * 2) end += more;
+    return end;
+}
+
+static int in_list_before(const struct Job *a, const struct Job *b)
+{
+    const struct Job *p;
+    for (p = firstjob; p; p = p->next) {
+        if (p == a) return 1;
+        if (p == b) return 0;
+    }
+    return 0;
+}
+
+/* Build the planned queue order of active QUEUED jobs without mutating
+ * firstjob or Job->gpu_passed. */
+static int build_order(struct Job ***out)
+{
+    struct Job *p, **order;
+    int *vpassed, nq = 0;
+    *out = NULL;
     for (p = firstjob; p; p = p->next)
-        if (p->state == RUNNING && p->estimate) ++n;
-    if (!(ends = malloc((size_t)(n + 1) * sizeof(*ends))))
-        error("Cannot allocate memory in start_time");
-    n = 0;
+        if (p->state == QUEUED && !p->kill_requested) ++nq;
+    if (!nq) return 0;
+    if (!(order = malloc((size_t)nq * sizeof(*order))) ||
+        !(vpassed = malloc((size_t)nq * sizeof(*vpassed))))
+        error("Cannot allocate memory for queue order");
+    nq = 0;
     for (p = firstjob; p; p = p->next)
-        if (p->state == RUNNING && p->estimate) {
-            double end = p->started_at + (double)p->estimate;
-            ends[n++] = (struct End){end > now ? end : now, p->num_slots, p->num_gpus};
+        if (p->state == QUEUED && !p->kill_requested) {
+            order[nq] = p;
+            vpassed[nq] = p->gpu_passed;
+            ++nq;
         }
-    qsort(ends, (size_t)n, sizeof(*ends), end_order);
-    for (i = 0; i < n && (cpus < job->num_slots || gpus < job->num_gpus); ++i) {
-        at = ends[i].at;
-        cpus += ends[i].cpus;
-        gpus += ends[i].gpus;
+    for (int i = 0; i < nq; ++i) {
+        if (!order[i]->num_gpus) continue;
+        int place = i;
+        for (int j = i - 1; j >= 0; --j) {
+            if (order[j]->num_gpus > 0 || vpassed[j] ||
+                order[j]->num_slots + order[i]->num_slots > max_slots)
+                break;
+            place = j;
+        }
+        if (place < i) {
+            struct Job *job = order[i];
+            int jp = vpassed[i];
+            memmove(order + place + 1, order + place,
+                    (size_t)(i - place) * sizeof(*order));
+            memmove(vpassed + place + 1, vpassed + place,
+                    (size_t)(i - place) * sizeof(*vpassed));
+            order[place] = job;
+            vpassed[place] = jp;
+            vpassed[place + 1] = 1;
+        }
     }
-    /* Jobs that end at the same time free their CPUs and GPUs together. */
-    for (; i < n && ends[i].at == at; ++i) {
-        cpus += ends[i].cpus;
-        gpus += ends[i].gpus;
-    }
-    free(ends);
-    if (cpus < job->num_slots || gpus < job->num_gpus) {
-        *extra_cpus = *extra_gpus = 0;
-        return -1;
-    }
-    *extra_cpus = cpus - job->num_slots;
-    *extra_gpus = gpus - job->num_gpus;
-    return at;
+    free(vpassed);
+    *out = order;
+    return nq;
 }
 
-/* Per-resource FIFO with backfilling. Jobs are taken in queue order. A job
- * that cannot start reserves what it asks for, so a later job may start
- * only within what is left after every earlier queued job's reservation.
- * A later job therefore never takes a CPU or GPU an earlier job is waiting
- * for, yet it may pass a job that waits only for a resource it does not
- * use. Every job uses at least one CPU, so once the reservations cover all
- * CPUs nothing behind can start, which keeps a job that needs all CPUs
- * from starving.
- *
- * The one exception is EASY backfilling. A later job with an estimate may
- * use any free CPUs and GPUs if, by its estimate, it ends before the first
- * waiting job could start, or if it uses only what that job leaves free
- * once it can start. Either way it does not delay that job.
- *
- * Returns the job's remaining shortage in *short_cpus and *short_gpus when
- * stop is given and reached, for the wait notice. -1 if no one should run. */
-static int schedule(const struct Job *stop, int *short_cpus, int *short_gpus)
+static void plan_insert(struct Plan *pl, int i, struct Step step)
+{
+    if (pl->n == pl->cap) {
+        pl->cap = pl->cap ? pl->cap * 2 : 64;
+        if (!(pl->step = realloc(pl->step, (size_t)pl->cap * sizeof(*pl->step))))
+            error("Cannot allocate memory for the plan");
+    }
+    memmove(pl->step + i + 1, pl->step + i, (size_t)(pl->n - i) * sizeof(*pl->step));
+    pl->step[i] = step;
+    ++pl->n;
+}
+
+static int plan_split(struct Plan *pl, double t)
+{
+    int i = pl->n - 1;
+    while (pl->step[i].at > t) --i;
+    if (pl->step[i].at == t) return i;
+    plan_insert(pl, i + 1, (struct Step){t, pl->step[i].cpus, pl->step[i].gpus});
+    return i + 1;
+}
+
+static void plan_take(struct Plan *pl, double start, double run, int cpus, int gpus)
+{
+    int i = plan_split(pl, start);
+    int end = run < INFINITY ? plan_split(pl, start + run) : pl->n;
+    for (; i < end; ++i) {
+        pl->step[i].cpus -= cpus;
+        pl->step[i].gpus -= gpus;
+    }
+}
+
+static void plan_running(struct Plan *pl, double now, const struct Job *starting)
+{
+    const struct Job *p;
+    pl->n = 0;
+    plan_insert(pl, 0, (struct Step){now, max_slots - busy_slots, max_gpus - busy_gpus});
+    for (p = firstjob; p; p = p->next) {
+        if (p->state != RUNNING) continue;
+        plan_take(pl, expected_end(p, now), INFINITY, -p->num_slots, -p->num_gpus);
+    }
+    if (starting)
+        plan_take(pl, now, job_length(starting), starting->num_slots, starting->num_gpus);
+}
+
+static double plan_fit(const struct Plan *pl, const struct Job *job)
+{
+    double run = job_length(job);
+    int i, j;
+    for (i = 0; i < pl->n; i = j + 1) {
+        for (j = i; j < pl->n && pl->step[j].at < pl->step[i].at + run; ++j)
+            if (pl->step[j].cpus < job->num_slots || pl->step[j].gpus < job->num_gpus) break;
+        if (j == pl->n || pl->step[j].at >= pl->step[i].at + run) return pl->step[i].at;
+    }
+    return INFINITY;
+}
+
+static int plan_waiting(struct Plan *pl, struct Job *const *order, int nq,
+                        const struct Job *ahead)
+{
+    for (int i = 0; i < nq; ++i) {
+        struct Job *p = order[i];
+        double start;
+        if (p == ahead) continue;
+        start = plan_fit(pl, p);
+        if (!ahead) p->planned = start;
+        else {
+            p->late = start > p->planned ? start - p->planned : 0;
+            if (p->late > 0 && p->delayed + p->late > slack(p) + 1e-9) return 0;
+        }
+        plan_take(pl, start, job_length(p), p->num_slots, p->num_gpus);
+    }
+    return 1;
+}
+
+int next_run_job(void)
 {
     int free_cpus = max_slots - busy_slots, free_gpus = max_gpus - busy_gpus;
-    int idle_cpus = free_cpus, idle_gpus = free_gpus;
-    double now = monotime(), deadline = -1;
-    int blocked = 0, extra_cpus = 0, extra_gpus = 0;
-    struct Job *p;
-    /* The notice scans up to its job even when no CPU is left, so it also
-     * sees the GPUs that earlier jobs reserve. */
-    for (p = firstjob; p != 0 && (stop || free_cpus > 0 || deadline >= 0); p = p->next) {
-        if (p->state != QUEUED) continue;
-        /* A job being killed in the queue keeps its reservation until it goes. */
-        int fits = !p->kill_requested && p->num_slots <= free_cpus &&
-                   p->num_gpus <= free_gpus;
-        int backfills = !p->kill_requested && deadline >= 0 && p->estimate &&
-                        p->num_slots <= idle_cpus && p->num_gpus <= idle_gpus &&
-                        (now + (double)p->estimate <= deadline ||
-                         (p->num_slots <= extra_cpus && p->num_gpus <= extra_gpus));
-        if (p == stop) {
-            *short_cpus = p->num_slots > free_cpus;
-            *short_gpus = p->num_gpus > free_gpus;
-            return -1;
+    double now = looked_at = monotime();
+    struct Job **order = NULL, *chosen = NULL;
+    int nq = build_order(&order), chosen_pos = -1;
+    struct Plan pl = {0};
+    for (int i = 0; i < nq && !chosen; ++i) {
+        struct Job *p = order[i];
+        if (p->num_slots > free_cpus || p->num_gpus > free_gpus) continue;
+        if (i == 0) {
+            chosen = p;
+            chosen_pos = 0;
+            break;
         }
-        if ((fits || backfills) && !stop) {
-            busy_slots = busy_slots + p->num_slots;
-            busy_gpus = busy_gpus + p->num_gpus;
-            return p->jobid;
+        if (!pl.n) {
+            plan_running(&pl, now, NULL);
+            plan_waiting(&pl, order, nq, NULL);
         }
-        if (!blocked && !stop) {
-            blocked = 1;
-            deadline = start_time(p, now, &extra_cpus, &extra_gpus);
+        plan_running(&pl, now, p);
+        if (plan_waiting(&pl, order, nq, p)) {
+            chosen = p;
+            chosen_pos = i;
         }
-        free_cpus = free_cpus > p->num_slots ? free_cpus - p->num_slots : 0;
-        free_gpus = free_gpus > p->num_gpus ? free_gpus - p->num_gpus : 0;
     }
-    return -1;
+    free(pl.step);
+    if (!chosen) {
+        free(order);
+        return -1;
+    }
+    if (chosen_pos > 0) {
+        for (int i = 0; i < nq; ++i)
+            if (i != chosen_pos) order[i]->delayed += order[i]->late;
+    }
+    if (chosen->num_gpus > 0 && chosen_pos + 1 < nq) {
+        struct Job *behind = order[chosen_pos + 1];
+        if (!behind->num_gpus && in_list_before(behind, chosen))
+            behind->gpu_passed = 1;
+    }
+    free(order);
+    busy_slots += chosen->num_slots;
+    busy_gpus += chosen->num_gpus;
+    return chosen->jobid;
 }
 
-int next_run_job()
+static void shortage(const struct Job *job, struct Job *const *order, int nq,
+                     int *ahead, int *short_cpus, int *short_gpus)
 {
-    return schedule(NULL, NULL, NULL);
+    int free_cpus = max_slots - busy_slots, free_gpus = max_gpus - busy_gpus;
+    const struct Job *p;
+    int count = 0;
+    for (p = firstjob; p; p = p->next)
+        if (p->state == RUNNING) ++count;
+    for (int i = 0; i < nq && order[i] != job; ++i) {
+        ++count;
+        free_cpus = free_cpus > order[i]->num_slots ? free_cpus - order[i]->num_slots : 0;
+        free_gpus = free_gpus > order[i]->num_gpus ? free_gpus - order[i]->num_gpus : 0;
+    }
+    *ahead = count;
+    *short_cpus = job->num_slots > free_cpus;
+    *short_gpus = job->num_gpus > free_gpus;
 }
 
 /* junban keeps the results of the last 1000 finished jobs, so junban wait
@@ -562,12 +704,23 @@ void s_end_job(const struct Result *result, int jobid)
     job_finished(result, jobid);
 }
 
-int s_needs_poll(void)
+double s_next_wake(void)
 {
     struct Job *job;
-    for (job = firstjob; job; job = job->next)
-        if (job->finish_pending || job->stop_deadline) return 1;
-    return 0;
+    double now = monotime(), wake = -1;
+    int has_queued = 0;
+    for (job = firstjob; job; job = job->next) {
+        if (job->finish_pending || job->stop_deadline) return 0.1;
+        if (job->state == QUEUED && !job->kill_requested) has_queued = 1;
+    }
+    if (!has_queued) return -1;
+    for (job = firstjob; job; job = job->next) {
+        double left;
+        if (job->state != RUNNING) continue;
+        left = expected_end(job, looked_at) - now;
+        if (wake < 0 || left < wake) wake = left > 0 ? left : 0;
+    }
+    return wake > 3600 ? 3600 : wake;
 }
 
 void s_poll_jobs(void)
