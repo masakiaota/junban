@@ -821,6 +821,104 @@ class QueueTests(unittest.TestCase):
             q.release("waiter")
             self.assertEqual(waiter.wait(timeout=3), 0)
 
+    def test_backfill_checks_residual_gpu_reordering(self):
+        with Queue(4) as q:
+            g0 = q.start("g0", 1, gpus=1, estimate="1h")
+            q.pids("g0")
+            r = q.start("r", 2, estimate="4h")
+            q.pids("r")
+            b = q.start("b", 1, estimate="1m")
+            q.pids("b")
+            c1 = q.start("c1", 1, estimate="10m")
+            q.wait_rows(4)
+            c2 = q.start("c2", 2, estimate="2h")
+            q.wait_rows(5)
+            g1 = q.start("g1", 1, gpus=1, estimate="1h")
+            q.wait_rows(6)
+            g2 = q.start("g2", 2, gpus=1, estimate="10m")
+            # Planned virtual order is [g1(5), c1(3), g2(6), c2(4)].
+            self.assertEqual(q.wait_rows(7), [
+                (0, "running"), (1, "running"), (2, "running"),
+                (5, "queued"), (3, "queued"), (6, "queued"), (4, "queued"),
+            ])
+            q.release("b")
+            self.assertEqual(b.wait(timeout=3), 0)
+            time.sleep(0.15)
+            # Starting c1 removes its GPU-passed barrier in the residual queue,
+            # letting c2 move ahead of g2 in [g1, c2, g2] and delay g2 by 2h (> 2m slack).
+            self.assertFalse((q.path / "c1.pids").exists())
+            q.release("g0")
+            self.assertEqual(g0.wait(timeout=3), 0)
+            q.pids("g1")
+            q.pids("c1")
+            q.release("c1")
+            self.assertEqual(c1.wait(timeout=3), 0)
+            q.release("g1")
+            self.assertEqual(g1.wait(timeout=3), 0)
+            q.pids("g2")
+            self.assertFalse((q.path / "c2.pids").exists())
+            for name, p in (("g2", g2), ("r", r)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+            q.pids("c2")
+            q.release("c2")
+            self.assertEqual(c2.wait(timeout=3), 0)
+
+        with Queue(4) as q:
+            g0 = q.start("g0", 1, gpus=1, estimate="1h")
+            q.pids("g0")
+            r = q.start("r", 2, estimate="4h")
+            q.pids("r")
+            b = q.start("b", 1, estimate="1m")
+            q.pids("b")
+            c1 = q.start("c1", 1, estimate="1m")
+            q.wait_rows(4)
+            c2 = q.start("c2", 2, estimate="80s")
+            q.wait_rows(5)
+            g1 = q.start("g1", 2, gpus=1, estimate="1h")
+            q.wait_rows(6)
+            g2 = q.start("g2", 2, gpus=1, estimate="10m")  # slack 120s
+            self.assertEqual(q.wait_rows(7), [
+                (0, "running"), (1, "running"), (2, "running"),
+                (5, "queued"), (3, "queued"), (6, "queued"), (4, "queued"),
+            ])
+            q.release("b")
+            self.assertEqual(b.wait(timeout=3), 0)
+            # Starting c1 reorders residual [g1, c2, g2], delaying g2 by 80s (<= 120s slack).
+            q.pids("c1")
+            q.release("c1")
+            self.assertEqual(c1.wait(timeout=3), 0)
+            # c3 (61m) delays g1 and g2 by ~61s, pushing g2 past 120s slack (80+61 > 120s).
+            c3 = q.start("c3", 1, estimate="61m")
+            q.wait_rows(6)
+            time.sleep(0.15)
+            self.assertFalse((q.path / "c3.pids").exists())
+            for jobid, state in q.rows():
+                if state == "queued":
+                    self.assertEqual(q.call("kill", jobid), (0, b"", b""))
+            for p in (c2, g1, g2, c3):
+                p.communicate(timeout=3)
+            for name, p in (("g0", g0), ("r", r)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+
+    def test_int_max_slots_keeps_all_cpu_barrier(self):
+        with Queue(2147483647) as q:
+            r = q.start("r", 1, estimate="1h")
+            q.pids("r")
+            all_cpu = q.start("all", estimate="1h")
+            q.wait_rows(2)
+            g = q.start("g", 1, gpus=1, estimate="2h")
+            self.assertEqual(q.wait_rows(3), [(0, "running"), (1, "queued"), (2, "queued")])
+            time.sleep(0.15)
+            self.assertFalse((q.path / "g.pids").exists())
+            for jobid in (2, 1):
+                self.assertEqual(q.call("kill", jobid), (0, b"", b""))
+            g.communicate(timeout=3)
+            all_cpu.communicate(timeout=3)
+            q.release("r")
+            self.assertEqual(r.wait(timeout=3), 0)
+
 
     def server_args(self, q):
         return subprocess.run(["ps", "-p", str(q.server()), "-o", "args="],

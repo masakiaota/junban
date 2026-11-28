@@ -344,22 +344,23 @@ static int in_list_before(const struct Job *a, const struct Job *b)
 
 /* Build the planned queue order of active QUEUED jobs without mutating
  * firstjob or Job->gpu_passed. */
-static int build_order(struct Job ***out)
+static int build_order_for(struct Job ***out, const struct Job *skip,
+                           const struct Job *extra_passed)
 {
     struct Job *p, **order;
     int *vpassed, nq = 0;
     *out = NULL;
     for (p = firstjob; p; p = p->next)
-        if (p->state == QUEUED && !p->kill_requested) ++nq;
+        if (p->state == QUEUED && !p->kill_requested && p != skip) ++nq;
     if (!nq) return 0;
     if (!(order = malloc((size_t)nq * sizeof(*order))) ||
         !(vpassed = malloc((size_t)nq * sizeof(*vpassed))))
         error("Cannot allocate memory for queue order");
     nq = 0;
     for (p = firstjob; p; p = p->next)
-        if (p->state == QUEUED && !p->kill_requested) {
+        if (p->state == QUEUED && !p->kill_requested && p != skip) {
             order[nq] = p;
-            vpassed[nq] = p->gpu_passed;
+            vpassed[nq] = p->gpu_passed || p == extra_passed;
             ++nq;
         }
     for (int i = 0; i < nq; ++i) {
@@ -367,7 +368,7 @@ static int build_order(struct Job ***out)
         int place = i;
         for (int j = i - 1; j >= 0; --j) {
             if (order[j]->num_gpus > 0 || vpassed[j] ||
-                order[j]->num_slots + order[i]->num_slots > max_slots)
+                order[j]->num_slots > max_slots - order[i]->num_slots)
                 break;
             place = j;
         }
@@ -386,6 +387,21 @@ static int build_order(struct Job ***out)
     free(vpassed);
     *out = order;
     return nq;
+}
+
+static int build_order(struct Job ***out)
+{
+    return build_order_for(out, NULL, NULL);
+}
+
+static struct Job *passed_behind(struct Job *const *order, int nq, int pos)
+{
+    if (order[pos]->num_gpus > 0 && pos + 1 < nq) {
+        struct Job *behind = order[pos + 1];
+        if (!behind->num_gpus && in_list_before(behind, order[pos]))
+            return behind;
+    }
+    return NULL;
 }
 
 static void plan_insert(struct Plan *pl, int i, struct Step step)
@@ -444,15 +460,12 @@ static double plan_fit(const struct Plan *pl, const struct Job *job)
     return INFINITY;
 }
 
-static int plan_waiting(struct Plan *pl, struct Job *const *order, int nq,
-                        const struct Job *ahead)
+static int plan_waiting(struct Plan *pl, struct Job *const *order, int nq, int check)
 {
     for (int i = 0; i < nq; ++i) {
         struct Job *p = order[i];
-        double start;
-        if (p == ahead) continue;
-        start = plan_fit(pl, p);
-        if (!ahead) p->planned = start;
+        double start = plan_fit(pl, p);
+        if (!check) p->planned = start;
         else {
             p->late = start > p->planned ? start - p->planned : 0;
             if (p->late > 0 && p->delayed + p->late > slack(p) + 1e-9) return 0;
@@ -466,41 +479,45 @@ int next_run_job(void)
 {
     int free_cpus = max_slots - busy_slots, free_gpus = max_gpus - busy_gpus;
     double now = looked_at = monotime();
-    struct Job **order = NULL, *chosen = NULL;
-    int nq = build_order(&order), chosen_pos = -1;
+    struct Job **order = NULL, **cand = NULL, *chosen = NULL, *mark = NULL;
+    int nq = build_order(&order), cand_nq = 0, chosen_pos = -1;
     struct Plan pl = {0};
     for (int i = 0; i < nq && !chosen; ++i) {
-        struct Job *p = order[i];
+        struct Job *p = order[i], *extra;
         if (p->num_slots > free_cpus || p->num_gpus > free_gpus) continue;
+        extra = passed_behind(order, nq, i);
         if (i == 0) {
             chosen = p;
             chosen_pos = 0;
+            mark = extra;
             break;
         }
         if (!pl.n) {
             plan_running(&pl, now, NULL);
-            plan_waiting(&pl, order, nq, NULL);
+            plan_waiting(&pl, order, nq, 0);
         }
+        free(cand);
+        cand = NULL;
+        cand_nq = build_order_for(&cand, p, extra);
         plan_running(&pl, now, p);
-        if (plan_waiting(&pl, order, nq, p)) {
+        if (plan_waiting(&pl, cand, cand_nq, 1)) {
             chosen = p;
             chosen_pos = i;
+            mark = extra;
         }
     }
     free(pl.step);
     if (!chosen) {
+        free(cand);
         free(order);
         return -1;
     }
     if (chosen_pos > 0) {
-        for (int i = 0; i < nq; ++i)
-            if (i != chosen_pos) order[i]->delayed += order[i]->late;
+        for (int i = 0; i < cand_nq; ++i)
+            cand[i]->delayed += cand[i]->late;
     }
-    if (chosen->num_gpus > 0 && chosen_pos + 1 < nq) {
-        struct Job *behind = order[chosen_pos + 1];
-        if (!behind->num_gpus && in_list_before(behind, chosen))
-            behind->gpu_passed = 1;
-    }
+    if (mark) mark->gpu_passed = 1;
+    free(cand);
     free(order);
     busy_slots += chosen->num_slots;
     busy_gpus += chosen->num_gpus;
