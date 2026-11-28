@@ -19,7 +19,7 @@ int server_socket = -1;
 
 static void usage(void)
 {
-    error("usage: run [-c N | --cpus N] [-g N | --gpus N] [--estimate DUR] [--tag TAG] [--detach] [--] command [args...]; ls [-a] [--id N]... [--dir NAME]... [--tag TAG]... | ls --summary; wait [-v] [--timeout DUR] [--tag TAG]... [ID...]; watch; kill ID | kill --tag TAG; shutdown; help; version");
+    error("usage: run -e DUR | --estimate DUR [-c N | --cpus N] [-g N | --gpus N] [--tag TAG] [--detach] [--] command [args...]; ls [-a] [--id N]... [--dir NAME]... [--tag TAG]... | ls --summary; wait [-v] [--timeout DUR] [--tag TAG]... [ID...]; watch; kill ID | kill --tag TAG; shutdown; help; version");
 }
 
 static unsigned long long duration(const char *s, const char *what)
@@ -105,15 +105,15 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "help") || !strcmp(argv[1], "--help")) {
         if (argc != 2) usage();
         puts("Usage:");
-        puts("  junban run [-c N] [-g N] [--estimate DUR] [--tag TAG] [--detach] [--] COMMAND [ARGS...]");
+        puts("  junban run -e DUR [-c N] [-g N] [--tag TAG] [--detach] [--] COMMAND [ARGS...]");
         puts("      Wait for a turn, then run COMMAND as if it were run directly. Returns when it ends.");
+        puts("      -e DUR, --estimate DUR");
+        puts("                       Required expected duration: 90s, 30m, 2h, 1d. Never a timeout.");
+        puts("                       A rough order of magnitude is enough; err slightly long.");
+        puts("                       Lets jobs use idle resources within each waiting job's slack.");
         puts("      -c N, --cpus N   CPUs the job uses. Without it, the job takes all CPUs and runs alone.");
         puts("      -g N, --gpus N   GPUs the job uses: 0 or 1. Without it, 0. Neither option changes");
         puts("                       the other: a GPU job that needs little CPU gives both, as -c 1 -g 1.");
-        puts("      --estimate DUR   Expected duration: 90s, 30m, 2h, 1d. Shown to others. Never a timeout.");
-        puts("                       Lets the job start early in idle CPUs if it ends before the first");
-        puts("                       waiting job could start, or uses only what that job leaves free.");
-        puts("                       Do not give less than you expect.");
         puts("      --tag TAG        Label the job as yours. Default: $JUNBAN_TAG.");
         puts("                       1-63 characters of A-Z a-z 0-9 . _ : @ + -");
         puts("      --detach         Queue the job, print only its ID on stdout, and return at once.");
@@ -137,7 +137,7 @@ int main(int argc, char **argv)
         puts("");
         puts("Waiting for jobs:");
         puts("  Run one job in the foreground: junban run returns when it ends.");
-        puts("  For parallel jobs: id=$(junban run --detach -c N CMD) for each, then junban wait ID...");
+        puts("  For parallel jobs: id=$(junban run --detach -e 10m -c N CMD) for each, then junban wait ID...");
         puts("  Do not loop over the output of junban ls; it lists other agents' jobs too.");
         puts("");
         puts("Output of ls, meant for scripts:");
@@ -163,7 +163,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "version") || !strcmp(argv[1], "--version")) {
         if (argc != 2) usage();
-        puts("junban 0.4.0 (based on task-spooler 1.0.4)");
+        puts("junban 0.5.0 (based on task-spooler 1.0.4)");
         return 0;
     }
     if (!strcmp(argv[1], "run")) {
@@ -186,7 +186,7 @@ int main(int argc, char **argv)
                 command_line.tag = tag = checked_tag(argv[i++], "tag");
                 continue;
             }
-            if (!strcmp(argv[i], "--estimate")) {
+            if (!strcmp(argv[i], "-e") || !strcmp(argv[i], "--estimate")) {
                 if (command_line.estimate || ++i == argc) usage();
                 command_line.estimate = duration(argv[i++], "estimate");
                 continue;
@@ -202,6 +202,8 @@ int main(int argc, char **argv)
             command_line.num_slots = number(argv[i++], 1);
         }
         if (i == argc) usage();
+        if (!command_line.estimate)
+            error("estimate is required; give -e DUR (e.g. -e 10m; rough is fine, never a timeout)");
         /* JUNBAN_TAG is only a default for an omitted --tag. */
         if (!tag && (tag = getenv("JUNBAN_TAG")) && *tag)
             command_line.tag = checked_tag(tag, "JUNBAN_TAG");

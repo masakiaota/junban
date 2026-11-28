@@ -37,39 +37,39 @@ If the new junban speaks a different protocol, the server keeps running the old 
 
 ### Run a job
 
-Put `junban run` in front of the command. Give the number of CPUs it uses with `-c`.
+Put `junban run` in front of the command, and give a rough duration with `-e` (`--estimate`). Give the number of CPUs it uses with `-c`.
 
 ```console
-$ junban run -c 4 python train.py
+$ junban run -c 4 -e 30m python train.py
 ```
 
 Without `-c`, the job is treated as using every CPU on the machine. No other job runs while it is running. Run benchmarks that measure run time without `-c`.
 
 ```console
-$ junban run python eval.py
+$ junban run -e 5m python eval.py
 ```
 
 ### Run a GPU job
 
 Give the number of GPUs a job uses with `-g` (`--gpus`). junban treats the GPU as one device, so `-g` is 0 or 1. Without `-g`, the job uses no GPU. Only one job with `-g 1` runs at a time.
 
-`-c` and `-g` do not change each other's default. `-g 1` alone still takes all CPUs, so the job runs alone. A GPU job that needs little CPU, such as training with MPS or MLX, should give both, so that CPU jobs can run beside it:
+`-c` and `-g` do not change each other's default. `-g 1` alone still takes all CPUs, so the job runs alone. A GPU job that needs little CPU, such as training with MPS or MLX, should give both, so that CPU jobs can run beside it. It is also planned ahead of CPU jobs it can run beside (see [Good to know](#good-to-know)):
 
 ```console
-$ junban run -c 1 -g 1 python train_mps.py
+$ junban run -c 1 -g 1 -e 30m python train_mps.py
 ```
 
 | Options | CPUs | GPUs |
 |---|---|---|
-| none | all | 0 |
-| `-c 4` | 4 | 0 |
-| `-c 1 -g 1` | 1 | 1 |
-| `-g 1` | all | 1 |
+| `-e DUR` | all | 0 |
+| `-c 4 -e DUR` | 4 | 0 |
+| `-c 1 -g 1 -e DUR` | 1 | 1 |
+| `-g 1 -e DUR` | all | 1 |
 
 If enough CPUs are free, the job starts right away. Otherwise it waits until they are. While it waits, junban shows what is going on, including whether it waits for CPUs, GPUs or both:
 
 ```console
-$ junban run python eval.py
+$ junban run -e 5m python eval.py
 junban: id=1 queued, cpus=all(4), gpus=0, 1 ahead, waiting for cpus
 junban:   running id=0 dir=demo cpus=1 gpus=0 elapsed=0s est=30m
 junban: id=1 started after 1s
@@ -82,7 +82,7 @@ These messages go to standard error. Standard output carries only the command's 
 `junban run` returns when the job ends. To run several jobs in parallel, use `--detach`. It puts the job in the queue, prints only the job ID on standard output, and returns at once:
 
 ```console
-$ id=$(junban run --detach -c 8 python train.py)
+$ id=$(junban run --detach -c 8 -e 2h python train.py)
 junban: id=63 log=/Users/me/Library/Caches/junban/queue.sock.logs/63.log
 ```
 
@@ -93,8 +93,8 @@ The job then waits for its turn and runs as usual. Its standard output and stand
 `junban wait` blocks until the given jobs have finished. Its exit status is the highest exit status of those jobs, so it is 0 when all of them succeeded:
 
 ```console
-$ a=$(junban run --detach -c 4 python train.py --fold 0)
-$ b=$(junban run --detach -c 4 python train.py --fold 1)
+$ a=$(junban run --detach -c 4 -e 1h python train.py --fold 0)
+$ b=$(junban run --detach -c 4 -e 1h python train.py --fold 1)
 $ junban wait "$a" "$b"
 ```
 
@@ -108,15 +108,13 @@ Wait with `junban wait`, not with a loop around `junban ls`. A loop over the who
 
 ### Say how long it will take
 
-You can tell junban how long you expect a job to take with `--estimate`. Write the time with a unit: `90s`, `30m`, `2h`, `1d`.
+Every `junban run` requires an estimate with `-e` (`--estimate`). Write the time with a unit: `90s`, `30m`, `2h`, `1d`.
 
 ```console
-$ junban run -c 8 --estimate 2h python train.py
+$ junban run -c 8 -e 2h python train.py
 ```
 
-The estimate is shown to jobs that are waiting. A job is never stopped for running past its estimate.
-
-A job with an estimate can also start ahead of waiting jobs (see [Good to know](#good-to-know)). Do not give a shorter time than you expect: a job that runs past its estimate delays the jobs it went ahead of.
+A rough order of magnitude (such as `1m`, `10m`, `1h`, `4h`) is enough. When unsure, err slightly long, but do not inflate it wildly. A job is never stopped for running past its estimate; the estimate is shown to waiting jobs and used to pack jobs into idle CPUs and GPUs (see [Good to know](#good-to-know)).
 
 ### Tag your jobs
 
@@ -124,7 +122,7 @@ A job with an estimate can also start ahead of waiting jobs (see [Good to know](
 
 ```console
 $ export JUNBAN_TAG=agent-1
-$ junban run -c 4 python train.py
+$ junban run -c 4 -e 30m python train.py
 $ junban ls --tag agent-1
 running id=5 dir=demo tag=agent-1 cpus=4 gpus=0 elapsed=10s cmd=python train.py
 $ junban kill --tag agent-1
@@ -197,9 +195,12 @@ If you interrupt `junban run` itself, with Ctrl-C for example, the command it is
 
 ## Good to know
 
-- Jobs start in the order they were submitted, for each of CPUs and GPUs. A waiting job holds on to the CPUs and GPUs it asks for, so a job behind it starts only if it fits in what is left. A CPU job can therefore start while a GPU job ahead of it waits for the GPU, but never takes a CPU that job is waiting for. A job that needs all CPUs holds them all, so nothing behind it starts first. This keeps a large job from waiting forever while small jobs keep going ahead of it.
-- The one exception keeps CPUs from sitting idle while a large job waits. A job with an estimate may start in the free CPUs and GPUs if, by its estimate, it ends before the first waiting job could start, or if it uses only CPUs and GPUs that the first waiting job leaves free once it can start. Either way that job is not delayed. junban works that time out from the estimates of the running jobs, counting a job past its estimate as ending at once. If the first waiting job needs what a running job without an estimate holds, nothing goes ahead. A job without an estimate always waits its turn.
-- `junban run a && b` puts only `a` in the queue. To queue both, write `junban run sh -c 'a && b'`.
+- Jobs are planned in queue order, and start early only within each waiting job's slack (a fifth of its `-e` estimate):
+  - **Queue order and GPU turn-taking**: jobs wait in arrival order, except that a GPU job is planned ahead of CPU jobs it can run beside (`cpus + gpu_cpus <= total_cpus`) so the GPU does not sit idle behind a long CPU queue. Once a GPU job actually starts ahead of a CPU job, that CPU job is not passed by later GPU jobs, so CPU and GPU work take turns. A job started without `-c` takes all CPUs, so it runs alone and is never passed by a GPU job.
+  - **Slack-based backfilling**: from the estimates, junban plans when each waiting job can start. A later job that fits now may start ahead only if the total delay it causes to each waiting job stays within that job's slack. Jobs started without `-c` follow the same rule before starting (never starved, while allowing idle resources to be used).
+  - **Overruns**: a running job past its estimate is projected to end 1 minute later, then 15, 30, 60 minutes later and so on. That shifts the plan without using up any waiting job's slack.
+  - Tags and directories never change the order.
+- `junban run a && b` puts only `a` in the queue. To queue both, write `junban run -e 10m sh -c 'a && b'`.
 - You cannot call `junban run` from inside a job that junban is running. It fails with an error (exit status 125). This keeps a job from waiting for itself and blocking the queue.
 - If a command exits and leaves child processes running in the background, `junban run` does not return until they finish.
 - The exit status of `junban run` is the exit status of the command. For junban's own errors, such as not being able to reach the queue or a bad argument, it returns 125.
@@ -211,15 +212,14 @@ Put something like this in `AGENTS.md` or `CLAUDE.md`:
 
 ```text
 - Always run long computations through junban run.
+- Always give a rough duration with -e (for example -e 10m or -e 1h); it is
+  required and never kills a job. Err slightly long when unsure.
 - Give the number of CPUs with -c, counting threads and child processes.
 - Run benchmarks that measure run time without -c.
 - Give -g 1 to jobs that use the GPU. Give -c as well, for example -c 1 -g 1.
-- When you can guess how long a job will take, say so with --estimate. A job
-  with an estimate can start early in idle CPUs. Do not give a shorter time
-  than you expect.
 - junban run in the foreground does not return until the job ends. To run jobs
-  in parallel, start each with id=$(junban run --detach ...) and pass the IDs
-  to junban wait. Its exit status is the highest exit status of the jobs.
+  in parallel, start each with id=$(junban run --detach -e 30m ...) and pass the
+  IDs to junban wait. Its exit status is the highest exit status of the jobs.
 - Never wait with a loop that greps the output of junban ls.
 - Do not stop other agents' jobs.
 ```
