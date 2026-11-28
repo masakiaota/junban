@@ -716,8 +716,8 @@ class QueueTests(unittest.TestCase):
                                               (3, "queued"), (1, "queued")])
             q.release("r")
             self.assertEqual(r.wait(timeout=3), 0)
-            # g2 waits only for the GPU. It keeps no CPUs free, so c runs
-            # beside g1 however many GPU jobs wait.
+            # g2 waits only for the GPU, which comes back with the CPUs it
+            # needs. It keeps no others free, so c runs beside g1.
             q.pids("g1")
             q.pids("c")
             self.assertEqual(dict(q.rows()), {1: "running", 2: "running", 3: "queued"})
@@ -725,6 +725,23 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(g1.wait(timeout=3), 0)
             q.pids("g2")
             for name, p in (("c", c), ("g2", g2)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+
+    def test_job_waiting_for_the_gpu_keeps_the_cpus_it_lacks(self):
+        with Queue(4) as q:
+            g1 = q.start("g1", 1, gpus=1)
+            q.pids("g1")
+            g2 = q.start("g2", 2, gpus=1)
+            q.wait_rows(2)
+            # g1 gives back one CPU with the GPU, and g2 needs two. c would
+            # take all three free CPUs for good, so it waits.
+            c = q.start("c", 3)
+            q.wait_rows(3)
+            time.sleep(0.15)
+            self.assertFalse((q.path / "c.pids").exists())
+            for name, p in (("g1", g1), ("g2", g2), ("c", c)):
+                q.pids(name)
                 q.release(name)
                 self.assertEqual(p.wait(timeout=3), 0)
 

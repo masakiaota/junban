@@ -331,6 +331,9 @@ struct Step {
 struct Plan {
     struct Step *step;
     int n, cap;
+    /* The CPUs of the job of unknown length that holds the GPU. They come
+     * back together with it. One GPU job runs at a time. */
+    int back;
 };
 
 static double slack(const struct Job *job)
@@ -381,6 +384,7 @@ static void plan_take(struct Plan *pl, double start, double run, int cpus, int g
 {
     int i = plan_split(pl, start);
     int end = start + run < INFINITY ? plan_split(pl, start + run) : pl->n;
+    if (run == INFINITY && gpus > 0) pl->back += cpus;
     for (; i < end; ++i) {
         pl->step[i].cpus -= cpus;
         pl->step[i].gpus -= gpus;
@@ -392,11 +396,15 @@ static void plan_take(struct Plan *pl, double start, double run, int cpus, int g
 static void plan_running(struct Plan *pl, double now, const struct Job *starting)
 {
     const struct Job *p;
-    pl->n = 0;
+    pl->n = pl->back = 0;
     plan_insert(pl, 0, (struct Step){now, max_slots - busy_slots, max_gpus - busy_gpus});
-    for (p = firstjob; p; p = p->next)
-        if (p->state == RUNNING && p->estimate)
+    for (p = firstjob; p; p = p->next) {
+        if (p->state != RUNNING) continue;
+        if (p->estimate)
             plan_take(pl, expected_end(p, now), INFINITY, -p->num_slots, -p->num_gpus);
+        else if (p->num_gpus)
+            pl->back += p->num_slots;
+    }
     if (starting)
         plan_take(pl, now, length(starting), starting->num_slots, starting->num_gpus);
 }
@@ -418,21 +426,19 @@ static double plan_fit(const struct Plan *pl, const struct Job *job)
  * ahead, note each planned start. With one, note how much later each job
  * then starts, and return 0 once that is more than the job's slack has left.
  *
- * A job with no place asks for more CPUs or GPUs than stay free for good,
- * the last step. A job of unknown length may hold what it takes for good,
- * so behind a job short of CPUs it gets no place, and behind one short of
- * GPUs none if it uses a GPU. A job short of the GPU alone needs no CPUs
- * kept: it starts when the job that holds the GPU ends, which gives back
- * its CPUs too. A job ahead that has a place is covered by its planned
- * start.
+ * A job of unknown length may hold what it takes for good. So it gets a
+ * place only if what then stays free for good, the last step, still covers
+ * each job ahead of it that has no place, of whatever it uses itself. A job
+ * ahead that waits for the GPU gets back with it the CPUs of the job that
+ * holds it, so only the CPUs it asks for beyond those are kept for it. A
+ * job ahead that has a place is covered by its planned start.
  *
  * Behind a job started without -c that has no place, no job gets one, and
  * none starts. */
 static int plan_waiting(struct Plan *pl, const struct Job *ahead)
 {
-    /* Whether a job with no place is short of CPUs, is short of GPUs, or was
-     * started without -c. */
-    int no_cpus = 0, no_gpus = 0, shut = 0;
+    int most_cpus = 0, most_gpus = 0; /* The most kept for a job with no place. */
+    int shut = 0; /* Whether a job started without -c has no place. */
     struct Job *p;
     for (p = firstjob; p; p = p->next) {
         const struct Step *last = &pl->step[pl->n - 1];
@@ -442,11 +448,14 @@ static int plan_waiting(struct Plan *pl, const struct Job *ahead)
             if (shut) return 0;
             continue;
         }
-        if (!shut && (p->estimate || (!no_cpus && (!p->num_gpus || !no_gpus))))
+        if (!shut && (p->estimate ||
+                      (last->cpus - p->num_slots >= most_cpus &&
+                       (!p->num_gpus || last->gpus - p->num_gpus >= most_gpus))))
             start = plan_fit(pl, p);
         if (start == INFINITY) {
-            no_cpus |= p->num_slots > last->cpus;
-            no_gpus |= p->num_gpus > last->gpus;
+            int cpus = p->num_slots - (p->num_gpus > last->gpus ? pl->back : 0);
+            if (cpus > most_cpus) most_cpus = cpus;
+            if (p->num_gpus > most_gpus) most_gpus = p->num_gpus;
             shut |= p->cpus_unspecified;
         }
         if (!ahead) p->planned = start;

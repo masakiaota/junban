@@ -21,8 +21,9 @@ v0.5.0 (scheduling by slack):
    and behind a job that cannot run beside it, such as one started
    without -c. This needs no estimates. junban ls lists the waiting jobs
    in the order of the line, so job IDs there are no longer in order.
- - A job that waits only for the GPU no longer keeps CPUs free: the job
-   that holds the GPU gives its CPUs back with it.
+ - For a job that waits for the GPU, junban keeps free only the CPUs it
+   asks for beyond those of the job that holds the GPU, which come back
+   with it.
  - junban counts only on what it was told: a job without an estimate may
    run for good. It starts ahead of a waiting job only if all jobs
    without an estimate together leave that job what it asks for. While a
