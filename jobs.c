@@ -214,19 +214,25 @@ static int recv_string(int s, int size, char **dst)
 
 /* A job joins the end of the line. A job that uses a GPU instead lines up
  * ahead of the waiting jobs that can run beside it, so the GPU does not sit
- * idle while they use the CPUs. They give up only the CPUs it asks for,
- * since no more GPU jobs run at once than there are GPUs. It stays behind a
- * waiting job that uses a GPU too, and behind one it would leave too few
- * CPUs. */
+ * idle while they use the CPUs. It stays behind a waiting job that uses a
+ * GPU too, and behind one it would leave too few CPUs.
+ *
+ * GPU jobs and the jobs they go ahead of take turns: the job right behind
+ * the new one is passed for the last time, and a later GPU job stays behind
+ * it. So GPU jobs that keep coming cannot keep a waiting job from the CPUs
+ * they all need. */
 static void line_up(struct Job *job)
 {
     struct Job **p, **place = NULL; /* The link to the first job it goes ahead of. */
     for (p = &firstjob; *p != job; p = &(*p)->next) {
         if ((*p)->state != QUEUED) continue;
-        if ((*p)->num_gpus || (*p)->num_slots + job->num_slots > max_slots) place = NULL;
+        if ((*p)->num_gpus || (*p)->passed ||
+            (*p)->num_slots + job->num_slots > max_slots)
+            place = NULL;
         else if (!place) place = p;
     }
     if (!job->num_gpus || !place) return;
+    (*place)->passed = 1;
     *p = NULL;
     job->next = *place;
     *place = job;
@@ -255,6 +261,7 @@ int s_newjob(int s, struct msg *m)
     p->finish_pending = p->stop_kill_sent = 0;
     p->stop_deadline = 0;
     p->delayed = 0;
+    p->passed = 0;
     p->num_slots = p->cpus_unspecified ? max_slots : m->u.newjob.num_slots;
     p->num_gpus = m->u.newjob.num_gpus;
     line_up(p);

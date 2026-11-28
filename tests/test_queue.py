@@ -703,6 +703,36 @@ class QueueTests(unittest.TestCase):
                 q.release(name)
                 self.assertEqual(p.wait(timeout=3), 0)
 
+    def test_gpu_jobs_and_a_cpu_job_take_turns(self):
+        with Queue(4) as q:
+            r = q.start("r", 2)
+            q.pids("r")
+            g1 = q.start("g1", 2, gpus=1)
+            q.pids("g1")
+            c = q.start("c", 2)
+            q.wait_rows(3)
+            # g2 lines up ahead of c. That is the last time c is passed, so
+            # g3 stays behind it, however many GPU jobs come.
+            g2 = q.start("g2", 2, gpus=1)
+            q.wait_rows(4)
+            g3 = q.start("g3", 2, gpus=1)
+            self.assertEqual(q.wait_rows(5), [(0, "running"), (1, "running"), (3, "queued"),
+                                              (2, "queued"), (4, "queued")])
+            q.release("g1")
+            self.assertEqual(g1.wait(timeout=3), 0)
+            q.pids("g2")
+            q.release("g2")
+            self.assertEqual(g2.wait(timeout=3), 0)
+            q.pids("c")
+            time.sleep(0.15)
+            self.assertEqual(dict(q.rows()), {0: "running", 2: "running", 4: "queued"})
+            q.release("c")
+            self.assertEqual(c.wait(timeout=3), 0)
+            q.pids("g3")
+            for name, p in (("g3", g3), ("r", r)):
+                q.release(name)
+                self.assertEqual(p.wait(timeout=3), 0)
+
     def test_cpu_job_runs_beside_gpu_jobs_that_keep_waiting(self):
         with Queue(4) as q:
             r = q.start("r")
@@ -713,7 +743,7 @@ class QueueTests(unittest.TestCase):
             q.wait_rows(3)
             g2 = q.start("g2", 2, gpus=1)
             self.assertEqual(q.wait_rows(4), [(0, "running"), (2, "queued"),
-                                              (3, "queued"), (1, "queued")])
+                                              (1, "queued"), (3, "queued")])
             q.release("r")
             self.assertEqual(r.wait(timeout=3), 0)
             # g2 waits only for the GPU, which comes back with the CPUs it
@@ -758,11 +788,12 @@ class QueueTests(unittest.TestCase):
             queue("c2", 1)
             # g1 would leave b too few CPUs, so it passes only c2.
             self.assertEqual(queue("g1", 2, gpus=1), [1, 2, 4, 3])
-            # g2 stays behind g1, which uses the GPU too.
-            self.assertEqual(queue("g2", 1, gpus=1), [1, 2, 4, 5, 3])
+            # g2 stays behind g1, which uses the GPU too, and behind c2,
+            # which g1 passed.
+            self.assertEqual(queue("g2", 1, gpus=1), [1, 2, 4, 3, 5])
             # Nothing runs beside e, which takes all CPUs.
             queue("e")
-            self.assertEqual(queue("g3", 1, gpus=1), [1, 2, 4, 5, 3, 6, 7])
+            self.assertEqual(queue("g3", 1, gpus=1), [1, 2, 4, 3, 5, 6, 7])
             q.release("r")
             self.assertEqual(r.wait(timeout=3), 0)
             for name in ("c1", "b", "g1", "g2", "c2", "e", "g3"):

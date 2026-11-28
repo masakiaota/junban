@@ -190,6 +190,7 @@ struct Job
      * at the jobs: when the plan starts it (INFINITY if it cannot yet), and
      * how much later it would start with a job started ahead. */
     double delayed, planned, late;
+    int passed; /* A GPU job lined up right ahead of it (line_up). */
 };
 
 /* Bounded display fields keep control characters and unbounded commands off

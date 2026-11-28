@@ -16,11 +16,13 @@ v0.5.0 (scheduling by slack):
    more than its slack. A job started without -c and a job without an
    estimate have no slack.
  - A job that uses the GPU lines up ahead of the waiting jobs that can
-   run beside it, so the GPU is no longer left idle behind CPU jobs. They
-   give up only the CPUs of one GPU job. It stays behind earlier GPU jobs
-   and behind a job that cannot run beside it, such as one started
-   without -c. This needs no estimates. junban ls lists the waiting jobs
-   in the order of the line, so job IDs there are no longer in order.
+   run beside it, so the GPU is no longer left idle behind CPU jobs. The
+   job right behind it is not passed by a later GPU job, so GPU jobs
+   that keep coming cannot hold a job back. A GPU job stays behind
+   earlier GPU jobs and behind a job that cannot run beside it, such as
+   one started without -c. This needs no estimates. junban ls lists the
+   waiting jobs in the order of the line, so job IDs there are no longer
+   in order.
  - For a job that waits for the GPU, junban keeps free only the CPUs it
    asks for beyond those of the job that holds the GPU, which come back
    with it.
