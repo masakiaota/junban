@@ -84,9 +84,10 @@ void create_socket_path(char **path)
  * the logical CPU count. The file belongs to the queue it limits. The
  * default queue's is ~/.config/junban/cpus, in the account's home rather
  * than $HOME, so no caller's environment changes it; a queue named by
- * JUNBAN_SOCKET has its own beside its socket. A server reads it when it
- * starts, first before forking, so that a bad file stops the start with an
- * error. The total then stays for the server's life, live upgrades too. */
+ * JUNBAN_SOCKET has its own beside its socket. The process that starts the
+ * server reads it once, before forking, so that a bad file stops the start
+ * with an error; the server inherits the total and keeps it for its life,
+ * live upgrades too. */
 int detect_slots(void)
 {
     const char *socket = getenv("JUNBAN_SOCKET");
