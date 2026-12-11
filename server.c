@@ -391,8 +391,8 @@ void server_main(int notify_fd, char *_path, int ls, int lockfd)
     install_sigterm_handler();
     atexit(stop_sleep_prevention);
 
-    s_set_max_slots(detect_slots());
-
+    /* max_slots comes from the starting process, which checked the CPU
+     * file before forking. */
     notify_parent(notify_fd);
 
     server_loop(ls);

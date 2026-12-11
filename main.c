@@ -111,7 +111,8 @@ int main(int argc, char **argv)
         puts("                       Required expected duration: 90s, 30m, 2h, 1d. Never a timeout.");
         puts("                       A rough order of magnitude is enough; err slightly long.");
         puts("                       Lets jobs use idle resources within each waiting job's slack.");
-        puts("      -c N, --cpus N   CPUs the job uses. Without it, the job takes all CPUs and runs alone.");
+        puts("      -c N, --cpus N   CPUs the job uses, up to the CPU total. Without it, the job takes");
+        puts("                       all CPUs and runs alone.");
         puts("      -g N, --gpus N   GPUs the job uses: 0 or 1. Without it, 0. Neither option changes");
         puts("                       the other: a GPU job that needs little CPU gives both, as -c 1 -g 1.");
         puts("      --tag TAG        Label the job as yours. Default: $JUNBAN_TAG.");
@@ -134,6 +135,11 @@ int main(int argc, char **argv)
         puts("  junban kill ID       Stop a running job, or remove a queued one.");
         puts("  junban kill --tag TAG   Do that to every running and queued job tagged TAG.");
         puts("  junban shutdown      Stop the queue server.");
+        puts("");
+        puts("CPU total:");
+        puts("  The queue hands out the number of CPUs in ~/.config/junban/cpus, or the logical CPU");
+        puts("  count without that file. The server reads it when it starts, so after changing it,");
+        puts("  run junban shutdown while no job runs or waits. ls --summary shows it as TOTAL.");
         puts("");
         puts("Waiting for jobs:");
         puts("  Run one job in the foreground: junban run returns when it ends.");
@@ -163,7 +169,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "version") || !strcmp(argv[1], "--version")) {
         if (argc != 2) usage();
-        puts("junban 0.5.0 (based on task-spooler 1.0.4)");
+        puts("junban 0.6.0 (based on task-spooler 1.0.4)");
         return 0;
     }
     if (!strcmp(argv[1], "run")) {
