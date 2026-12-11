@@ -6,6 +6,28 @@ agent-readable listings and wait notifications, a terminal watch view, and macOS
 idle-sleep prevention. Removed the old command-line interface and obsolete
 packaging, output capture, mail, dependencies, and queue-reordering features.
 
+v0.6.0 (the owner sets the CPU total):
+ - The queue hands out the number of CPUs in ~/.config/junban/cpus, or
+   the logical CPU count without that file. On a machine with
+   hyper-threading, jobs that share cache and memory can do more at one
+   job per core than at one per thread.
+ - Why a file: the total belongs to the machine, so it must not depend
+   on the session that happens to start the server, and it must survive
+   restarts. The path comes from the account's home, not from $HOME or
+   another variable. A queue chosen with JUNBAN_SOCKET reads
+   $JUNBAN_SOCKET.cpus, so each queue has its own. The undocumented
+   JUNBAN_SLOTS is removed.
+ - Why only at start: the total is set about once per machine, so the
+   server reads it when it starts and keeps it until it stops, live
+   upgrades included. Scheduling, accounting and the live state are
+   unchanged, and a job without -c still takes the whole total. To change
+   the total, run junban shutdown while no job runs or waits.
+ - A file that does not hold a whole number (optionally followed by a
+   newline) stops the server from starting, with an error naming the
+   file, rather than falling back silently.
+ - No protocol or live state change: a running 0.5.0 server switches in
+   place and keeps its total until it is restarted.
+
 v0.5.0 (required estimates and slack-based scheduling):
  - --estimate (-e) is now required for junban run, so every job has a finite
    expected duration in scheduling plans. Rough magnitudes such as -e 10m or

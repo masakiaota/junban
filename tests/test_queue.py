@@ -98,11 +98,17 @@ class Queue:
     def __init__(self, slots=4):
         self.path = Path(tempfile.mkdtemp(prefix="q-", dir=ROOT))
         self.bin = BIN
-        self.env = dict(os.environ, JUNBAN_SOCKET="s", JUNBAN_SLOTS=str(slots))
+        self.env = dict(os.environ, JUNBAN_SOCKET="s")
+        if slots:
+            self.set_cpus(slots)
         self.clients = []
         self.groups = set()
         self.server_pids = set()
         self.before_servers = servers()
+
+    def set_cpus(self, text):
+        """The queue's CPU total, read by a server when it starts."""
+        (self.path / "s.cpus").write_text("%s\n" % text)
 
     def popen(self, *args, **kw):
         env = kw.pop("env", self.env)
@@ -1068,21 +1074,38 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(a.wait(timeout=3), 0)
             self.assertEqual(b.wait(timeout=3), 0)
 
-    def test_detected_slots_and_override(self):
-        with Queue() as q:
-            env = dict(q.env)
-            env.pop("JUNBAN_SLOTS")
-            code, out, err = q.call("ls", "--summary", env=env)
-            self.assertEqual((code, err), (0, b""))
-            self.assertIn(("/%d " % os.cpu_count()).encode(), out)
-        with Queue(4) as q:
-            q.call("ls")
-            env = dict(q.env, JUNBAN_SLOTS="1")
-            self.assertEqual(q.call("run", "-e", "1m", "-c", "4", "true", env=env), (0, b"", b""))
-        for value in ("0", "-1", "bad", "99999999999999999999"):
-            with Queue() as q:
-                env = dict(q.env, JUNBAN_SLOTS=value)
-                self.own_failure(q.call("run", "-e", "1m", "true", env=env))
+    def summary(self, q, env=None):
+        code, out, err = q.call("ls", "--summary", env=env or q.env)
+        self.assertEqual((code, err), (0, b""))
+        return out
+
+    def test_cpu_total_file(self):
+        idle = "cpus 0/%d gpus 0/1 running 0 queued 0\n"
+        with Queue(None) as q:
+            self.assertEqual(self.summary(q), (idle % os.cpu_count()).encode())
+            # Only a starting server reads the file.
+            q.set_cpus(6)
+            self.assertEqual(self.summary(q), (idle % os.cpu_count()).encode())
+            self.assertEqual(q.call("shutdown")[0], 0)
+            self.assertEqual(self.summary(q), (idle % 6).encode())
+            # The starting caller's environment does not change it.
+            self.assertEqual(q.call("shutdown")[0], 0)
+            env = dict(q.env, JUNBAN_SLOTS="1", HOME=str(q.path), XDG_CONFIG_HOME=str(q.path))
+            self.assertEqual(self.summary(q, env), (idle % 6).encode())
+            self.assertEqual(q.call("shutdown")[0], 0)
+            (q.path / "s.cpus").write_text("0000000005")
+            self.assertEqual(self.summary(q), (idle % 5).encode())
+        for content in (b"", b"0", b"-1", b"+3", b" 6", b"6 ", b"6\n\n", b"1.5", b"bad",
+                        b"6\0", b"99999999999999999999", b"6" + b"0" * 40, "dir", "fifo"):
+            with self.subTest(content=content), Queue(None) as q:
+                cpus = q.path / "s.cpus"
+                if content == "dir":
+                    cpus.mkdir()
+                elif content == "fifo":
+                    os.mkfifo(cpus)
+                else:
+                    cpus.write_bytes(content)
+                self.own_failure(q.call("run", "-e", "1m", "true"), "s.cpus")
                 self.assertFalse((q.path / "s").exists())
 
     def test_socket_errors_and_legacy_environment(self):
@@ -1484,7 +1507,7 @@ class VisibilityOnlyTests(unittest.TestCase):
                            "ls     0 if it listed a job, 1 if it listed none"):
                 self.assertIn(phrase, text)
             self.assertLessEqual(max(map(len, text.splitlines())), 100)
-            self.assertEqual(q.call("version")[1], b"junban 0.5.0 (based on task-spooler 1.0.4)\n")
+            self.assertEqual(q.call("version")[1], b"junban 0.6.0 (based on task-spooler 1.0.4)\n")
             self.assertEqual(q.call("ls", "--summary"), (0, b"cpus 0/4 gpus 0/1 running 0 queued 0\n", b""))
             for args in (["--summary", "-a"], ["-a", "-a"], ["--summary", "--summary"]):
                 self.own_failure(q.call("ls", *args))

@@ -33,6 +33,24 @@ Upgrade junban the way you installed it, with `brew upgrade junban` or `make ins
 
 If the new junban speaks a different protocol, the server keeps running the old one. Stop it with `junban shutdown` when no jobs are running or queued. A server older than 0.4.0 cannot switch either, so after upgrading from one, run `junban shutdown` once at such a time.
 
+### Set the CPU total
+
+By default, junban hands out as many CPUs as the machine has logical CPUs. To change that, write the number to `~/.config/junban/cpus`, then restart the queue with `junban shutdown` while no job is running or waiting:
+
+```console
+$ mkdir -p ~/.config/junban
+$ echo 52 > ~/.config/junban/cpus
+$ junban shutdown
+$ junban ls --summary
+cpus 0/52 gpus 0/1 running 0 queued 0
+```
+
+For example, on a machine with 52 cores and 104 hardware threads, single-threaded jobs that use a lot of cache and memory get the most work done at 52 at once. Beyond that, the two threads of each core compete for cache and memory.
+
+- The junban server reads this file when it starts, and keeps that total until it stops, including across upgrades. Every job counts against it, whichever session queues it, and users and jobs need nothing new.
+- The file is found from the account's home directory, not from `$HOME` or other environment variables, so the session that happens to start the server does not change the total. A queue chosen with `JUNBAN_SOCKET` reads the file beside its socket (`$JUNBAN_SOCKET.cpus`) instead.
+- The file must hold a whole number, optionally followed by a newline. Otherwise the server does not start, and junban commands fail with an error naming the file. Delete the file to go back to the logical CPU count.
+
 ## Usage
 
 ### Run a job
@@ -43,7 +61,7 @@ Put `junban run` in front of the command, and give a rough duration with `-e` (`
 $ junban run -c 4 -e 30m python train.py
 ```
 
-Without `-c`, the job is treated as using every CPU on the machine. No other job runs while it is running. Run benchmarks that measure run time without `-c`.
+Without `-c`, the job is treated as using every CPU junban hands out (see [Set the CPU total](#set-the-cpu-total)). No other job runs while it is running. Run benchmarks that measure run time without `-c`.
 
 ```console
 $ junban run -e 5m python eval.py

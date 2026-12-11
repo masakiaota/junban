@@ -80,19 +80,51 @@ void create_socket_path(char **path)
         error("socket path is too long or empty");
 }
 
+/* The CPUs the queue hands out: the number its owner wrote to a file, else
+ * the logical CPU count. The file belongs to the queue it limits. The
+ * default queue's is ~/.config/junban/cpus, in the account's home rather
+ * than $HOME, so no caller's environment changes it; a queue named by
+ * JUNBAN_SOCKET has its own beside its socket. A server reads it when it
+ * starts, first before forking, so that a bad file stops the start with an
+ * error. The total then stays for the server's life, live upgrades too. */
 int detect_slots(void)
 {
-    const char *s = getenv("JUNBAN_SLOTS");
+    const char *socket = getenv("JUNBAN_SOCKET");
+    struct passwd *pw;
+    struct stat st;
+    char *path, text[32];
     long n = 0;
-    if (s) {
-        if (!*s) error("invalid JUNBAN_SLOTS");
-        for (; *s; ++s) {
-            if (*s < '0' || *s > '9' || n > (INT_MAX - (*s - '0')) / 10)
-                error("invalid JUNBAN_SLOTS");
-            n = n * 10 + (*s - '0');
+    ssize_t size = -1, i = 0;
+    int fd;
+    if (socket) {
+        if ((path = malloc(strlen(socket) + sizeof(".cpus"))))
+            sprintf(path, "%s.cpus", socket);
+    } else {
+        pw = getpwuid(getuid());
+        if (!pw || !pw->pw_dir) error("cannot determine home directory");
+        if ((path = malloc(strlen(pw->pw_dir) + sizeof("/.config/junban/cpus"))))
+            sprintf(path, "%s/.config/junban/cpus", pw->pw_dir);
+    }
+    if (!path) error("out of memory");
+    /* Opened without waiting, so nothing in the file's place can hang. */
+    fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT) {
+        n = sysconf(_SC_NPROCESSORS_ONLN);
+        if (n < 1 || n > INT_MAX) error("cannot determine CPU count");
+    } else {
+        if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+            size = read(fd, text, sizeof(text));
+        if (fd >= 0) close(fd);
+        /* The whole file: a number, then at most a newline. */
+        for (; i < size && text[i] >= '0' && text[i] <= '9'; ++i) {
+            if (n > (INT_MAX - (text[i] - '0')) / 10) break;
+            n = n * 10 + (text[i] - '0');
         }
-    } else n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n < 1 || n > INT_MAX) error("cannot determine CPU count");
+        if (i < size && text[i] == '\n') ++i;
+        if (size <= 0 || size == (ssize_t)sizeof(text) || i != size || n < 1)
+            error("%s must hold the number of CPUs to hand out, such as 52", path);
+    }
+    free(path);
     return (int)n;
 }
 
