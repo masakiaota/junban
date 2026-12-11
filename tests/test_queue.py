@@ -57,6 +57,16 @@ def receive_message(sock):
     return MESSAGE.unpack(data)
 
 
+def assert_closed_by_server(sock):
+    """The server closed the connection. When it closes without reading what
+    the client sent, Linux resets the connection instead of ending it."""
+    try:
+        data = sock.recv(64)
+    except ConnectionResetError:
+        return
+    assert data == b"", data
+
+
 def connect_raw(q):
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(3)
@@ -530,8 +540,9 @@ class QueueTests(unittest.TestCase):
             # Raw wire rejection when estimate=0 is sent directly.
             with connect_raw(q) as s:
                 send_message(s, "NEWJOB", 5, 0, 0, 0, 0, 0, -1, 0, 0, estimate=0)
-                s.sendall(b"true\x00")
-                self.assertEqual(s.recv(64), b"")
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    s.sendall(b"true\x00")  # may meet the close already
+                assert_closed_by_server(s)
             self.assertEqual(q.call("run", "-e", "1m", "true"), (0, b"", b""))
             self.assertEqual(q.rows(), [])
 
@@ -2398,7 +2409,7 @@ class ReviewFixTests(unittest.TestCase):
                     out, err = listing.communicate(timeout=3)
                     self.assertEqual((listing.returncode, err), (0 if out else 1, b""))
                     self.assertRegex(out, rb"^(?:(?:running|queued) id=\d+ .*\n)*$")
-                    self.assertEqual(bad.recv(1), b"")
+                    assert_closed_by_server(bad)
 
     def test_stalled_snapshot_reader_times_out_without_disconnect(self):
         with Queue(1) as q:
