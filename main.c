@@ -111,7 +111,8 @@ int main(int argc, char **argv)
         puts("                       Required expected duration: 90s, 30m, 2h, 1d. Never a timeout.");
         puts("                       A rough order of magnitude is enough; err slightly long.");
         puts("                       Lets jobs use idle resources within each waiting job's slack.");
-        puts("      -c N, --cpus N   CPUs the job uses. Without it, the job takes all CPUs and runs alone.");
+        puts("      -c N, --cpus N   CPUs the job uses. Without it, or above the CPU total, the job takes");
+        puts("                       all CPUs and runs alone.");
         puts("      -g N, --gpus N   GPUs the job uses: 0 or 1. Without it, 0. Neither option changes");
         puts("                       the other: a GPU job that needs little CPU gives both, as -c 1 -g 1.");
         puts("      --tag TAG        Label the job as yours. Default: $JUNBAN_TAG.");
@@ -135,6 +136,12 @@ int main(int argc, char **argv)
         puts("  junban kill --tag TAG   Do that to every running and queued job tagged TAG.");
         puts("  junban shutdown      Stop the queue server.");
         puts("");
+        puts("CPU total:");
+        puts("  junban hands out as many CPUs as the number in ~/.config/junban/cpus");
+        puts("  ($XDG_CONFIG_HOME/junban/cpus when set), else the logical CPU count. Only the server");
+        puts("  reads the file, at every junban command, so a change applies at once to every job,");
+        puts("  whoever queued it. Running jobs are never stopped. Shown as TOTAL in ls --summary.");
+        puts("");
         puts("Waiting for jobs:");
         puts("  Run one job in the foreground: junban run returns when it ends.");
         puts("  For parallel jobs: id=$(junban run --detach -e 10m -c N CMD) for each, then junban wait ID...");
@@ -146,7 +153,8 @@ int main(int argc, char **argv)
         puts("  STATE                  running, queued, or done (finished; with -a).");
         puts("  id, dir, cmd           Job ID, directory it was started from, command (always last).");
         puts("  tag, log               The job's tag; output file of a --detach job. Shown when set.");
-        puts("  cpus=N, cpus=all(N)    all(N): -c was not given, so the job takes all N CPUs.");
+        puts("  cpus=N, cpus=all(N)    all(N): -c was not given or exceeds the total, so the job");
+        puts("                         takes all N CPUs.");
         puts("  gpus=N                 GPUs the job uses (-g); 0 when not given.");
         puts("  elapsed=, waited=, est=   Time running (waited= while queued), declared estimate.");
         puts("  over                   The job has run longer than its estimate.");
@@ -163,7 +171,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "version") || !strcmp(argv[1], "--version")) {
         if (argc != 2) usage();
-        puts("junban 0.5.0 (based on task-spooler 1.0.4)");
+        puts("junban 0.6.0 (based on task-spooler 1.0.4)");
         return 0;
     }
     if (!strcmp(argv[1], "run")) {
@@ -282,8 +290,6 @@ int main(int argc, char **argv)
     switch (command_line.request) {
     case c_QUEUE:
         c_get_max_slots();
-        if (command_line.num_slots > command_line.max_slots)
-            error("requested CPUs exceed queue total (%d)", command_line.max_slots);
         if (command_line.num_gpus > command_line.max_gpus)
             error("requested GPUs exceed queue total (%d)", command_line.max_gpus);
         if (command_line.detach) command_line.log_prefix = c_log_prefix();

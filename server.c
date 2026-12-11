@@ -391,8 +391,6 @@ void server_main(int notify_fd, char *_path, int ls, int lockfd)
     install_sigterm_handler();
     atexit(stop_sleep_prevention);
 
-    s_set_max_slots(detect_slots());
-
     notify_parent(notify_fd);
 
     server_loop(ls);
@@ -493,6 +491,8 @@ static void server_loop(int ls)
             if (errno == EINTR) continue;
             error("queue select failed");
         }
+        /* Before any request or start, so a changed total applies to all. */
+        max_slots = total_cpus();
         if (FD_ISSET(ls,&readset))
         {
             int cs;
@@ -654,7 +654,6 @@ static enum Break
                 m.u.newjob.label_size < 0 || m.u.newjob.label_size > 4096 ||
                 m.u.newjob.tag_size < 0 || m.u.newjob.tag_size > 64 ||
                 m.u.newjob.log_size < 0 || m.u.newjob.log_size > 4096 ||
-                m.u.newjob.num_slots > max_slots ||
                 m.u.newjob.num_gpus < 0 || m.u.newjob.num_gpus > max_gpus)
                 return CLOSE;
             client_cs[index].jobid = s_newjob(s, &m);

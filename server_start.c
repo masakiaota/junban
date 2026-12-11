@@ -80,20 +80,48 @@ void create_socket_path(char **path)
         error("socket path is too long or empty");
 }
 
-int detect_slots(void)
+/* The CPUs junban hands out on this machine. The owner sets them by
+ * writing a number to one file, which only the server reads, after every
+ * wake: so the total holds for every job whoever queued it, survives
+ * restarts, and a change applies at the next junban command. A file that
+ * does not hold a number from 1 to MAX_TOTAL_CPUS counts as no file. */
+#define MAX_TOTAL_CPUS 1000000 /* Keeps CPU sums over every job in an int. */
+static const char *cpus_file(void)
 {
-    const char *s = getenv("JUNBAN_SLOTS");
+    static char *path;
+    const char *base = getenv("XDG_CONFIG_HOME"), *suffix = "/junban/cpus";
+    struct passwd *pw;
+    if (path) return path;
+    if (!base || base[0] != '/') {
+        /* The account's home, not $HOME, as for the queue directory. */
+        pw = getpwuid(getuid());
+        if (!pw || !pw->pw_dir) return NULL;
+        base = pw->pw_dir;
+        suffix = "/.config/junban/cpus";
+    }
+    if ((path = malloc(strlen(base) + strlen(suffix) + 1)))
+        sprintf(path, "%s%s", base, suffix);
+    return path;
+}
+
+int total_cpus(void)
+{
+    const char *path = cpus_file(), *p;
+    char text[16];
     long n = 0;
-    if (s) {
-        if (!*s) error("invalid JUNBAN_SLOTS");
-        for (; *s; ++s) {
-            if (*s < '0' || *s > '9' || n > (INT_MAX - (*s - '0')) / 10)
-                error("invalid JUNBAN_SLOTS");
-            n = n * 10 + (*s - '0');
-        }
-    } else n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n < 1 || n > INT_MAX) error("cannot determine CPU count");
-    return (int)n;
+    ssize_t size = 0;
+    int fd = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd >= 0) {
+        size = read(fd, text, sizeof(text) - 1);
+        close(fd);
+    }
+    text[size > 0 ? size : 0] = '\0';
+    for (p = text; *p >= '0' && *p <= '9' && n <= MAX_TOTAL_CPUS; ++p)
+        n = n * 10 + (*p - '0');
+    if (p[strspn(p, " \t\n")] || n > MAX_TOTAL_CPUS)
+        n = 0;
+    if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n < 1 ? 1 : n > MAX_TOTAL_CPUS ? MAX_TOTAL_CPUS : (int)n;
 }
 
 int try_connect(int s)
@@ -167,8 +195,6 @@ int ensure_server_up()
                     error("cannot remove stale queue socket: %s", strerror(errno));
             } else if (errno != ENOENT)
                 error("cannot inspect queue socket: %s", strerror(errno));
-            /* Validate before forking so startup errors reach the caller. */
-            s_set_max_slots(detect_slots());
             ls = socket(AF_UNIX, SOCK_STREAM, 0);
             if (ls < 0) error("cannot create queue socket: %s", strerror(errno));
             fcntl(ls, F_SETFD, FD_CLOEXEC);

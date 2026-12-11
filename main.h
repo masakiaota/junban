@@ -174,7 +174,7 @@ struct Job
     char *label;
     char *tag;
     char *log;
-    int num_slots;
+    int num_slots; /* -c as given; 0 without it. Use job_cpus(). */
     int num_gpus;
     int cpus_unspecified;
     int kill_requested;
@@ -195,7 +195,7 @@ struct Job
 /* Bounded display fields keep control characters and unbounded commands off
  * terminals. The server's full original command and label remain in Job. */
 struct Job_view {
-    int jobid, state, cpus, gpus, unspecified, killed, client_lost, status, signal;
+    int jobid, state, cpus, gpus, all, killed, client_lost, status, signal;
     double elapsed, waited;
     unsigned long long estimate;
     long long ended; /* Wall-clock end, in seconds since the epoch; 0 if none. */
@@ -254,6 +254,8 @@ void c_get_max_slots();
 
 /* jobs.c */
 void s_mark_job_running(int jobid);
+int job_takes_all(const struct Job *job);
+int job_cpus(const struct Job *job);
 const char * jstate2string(enum Jobstate s);
 int s_newjob(int s, struct msg *m);
 int next_run_job();
@@ -263,7 +265,6 @@ void s_process_runjob_ok(int jobid, int pid);
 int s_kill_job(int jobid);
 void s_terminate_job(int jobid);
 void s_send_runjob(int s, int jobid);
-void s_set_max_slots(int new_max_slots);
 void s_get_max_slots(int s);
 void dump_jobs_struct(FILE *out);
 void live_put(FILE *f, const void *data, size_t size);
@@ -281,7 +282,7 @@ void dump_conns_struct(FILE *out);
 
 /* server_start.c */
 void create_socket_path(char **path);
-int detect_slots(void);
+int total_cpus(void);
 int try_connect(int s);
 void wait_server_up(int fd);
 void notify_parent(int fd);

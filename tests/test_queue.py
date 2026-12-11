@@ -98,11 +98,20 @@ class Queue:
     def __init__(self, slots=4):
         self.path = Path(tempfile.mkdtemp(prefix="q-", dir=ROOT))
         self.bin = BIN
-        self.env = dict(os.environ, JUNBAN_SOCKET="s", JUNBAN_SLOTS=str(slots))
+        self.env = dict(os.environ, JUNBAN_SOCKET="s",
+                        XDG_CONFIG_HOME=str(self.path / "config"))
+        if slots:
+            self.set_cpus(slots)
         self.clients = []
         self.groups = set()
         self.server_pids = set()
         self.before_servers = servers()
+
+    def set_cpus(self, text):
+        """Write the owner's CPU total, which the server reads when it wakes."""
+        cpus = self.path / "config" / "junban" / "cpus"
+        cpus.parent.mkdir(parents=True, exist_ok=True)
+        cpus.write_text("%s\n" % text)
 
     def popen(self, *args, **kw):
         env = kw.pop("env", self.env)
@@ -330,7 +339,6 @@ class QueueTests(unittest.TestCase):
             for value in ("x", "1x", "0", "-1", "+1", " 1", "1.5", "999999999999", ""):
                 self.own_failure(q.call("run", "-e", "1m", "-c", value, "true"))
             self.assertFalse((q.path / "s").exists())
-            self.own_failure(q.call("run", "-e", "1m", "-c", "5", "true"), "CPUs")
             self.assertEqual(q.rows(), [])
             a = q.start("a", 3)
             q.pids("a")
@@ -1068,22 +1076,59 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(a.wait(timeout=3), 0)
             self.assertEqual(b.wait(timeout=3), 0)
 
-    def test_detected_slots_and_override(self):
-        with Queue() as q:
-            env = dict(q.env)
-            env.pop("JUNBAN_SLOTS")
-            code, out, err = q.call("ls", "--summary", env=env)
-            self.assertEqual((code, err), (0, b""))
-            self.assertIn(("/%d " % os.cpu_count()).encode(), out)
+    def summary_total(self, q):
+        code, out, err = q.call("ls", "--summary")
+        self.assertEqual((code, err), (0, b""))
+        return int(out.split()[1].split(b"/")[1])
+
+    def test_cpu_total_file(self):
+        with Queue(None) as q:
+            self.assertEqual(self.summary_total(q), os.cpu_count())
+            for text in ("6", "  ", "0", "-3", "+3", "3x", "1.5", "1000001", "99999999999999999999"):
+                q.set_cpus(text)
+                self.assertEqual(self.summary_total(q), 6 if text == "6" else os.cpu_count(), text)
+            q.set_cpus("3")
+            self.assertEqual(self.summary_total(q), 3)
+            (q.path / "config" / "junban" / "cpus").unlink()
+            self.assertEqual(self.summary_total(q), os.cpu_count())
+            # Only the server's file counts, never the caller's environment.
+            other = dict(q.env, XDG_CONFIG_HOME=str(q.path / "elsewhere"), JUNBAN_SLOTS="1")
+            q.set_cpus("5")
+            self.assertEqual(q.call("ls", "--summary", env=other)[1], b"cpus 0/5 gpus 0/1 running 0 queued 0\n")
+
+    def test_cpu_total_change_applies_to_every_job(self):
         with Queue(4) as q:
-            q.call("ls")
-            env = dict(q.env, JUNBAN_SLOTS="1")
-            self.assertEqual(q.call("run", "-e", "1m", "-c", "4", "true", env=env), (0, b"", b""))
-        for value in ("0", "-1", "bad", "99999999999999999999"):
-            with Queue() as q:
-                env = dict(q.env, JUNBAN_SLOTS=value)
-                self.own_failure(q.call("run", "-e", "1m", "true", env=env))
-                self.assertFalse((q.path / "s").exists())
+            whole = q.start("whole")
+            q.pids("whole")
+            # Above the total, -c means what no -c means: every CPU, alone.
+            big = q.start("big", 6)
+            q.wait_rows(2)
+            self.assertRegex(q.call("ls")[1].decode(), r"\nqueued id=1 dir=\S+ cpus=all\(4\) ")
+            # Raised, the job without -c still holds every CPU and runs alone.
+            q.set_cpus("8")
+            self.assertEqual(q.call("ls", "--summary")[1], b"cpus 8/8 gpus 0/1 running 1 queued 1\n")
+            self.assertRegex(q.call("ls")[1].decode(), r"\nqueued id=1 dir=\S+ cpus=6 ")
+            q.release("whole")
+            self.assertEqual(whole.wait(timeout=3), 0)
+            q.pids("big")
+            small = q.start("small", 2)
+            q.pids("small")
+            self.assertEqual(q.call("ls", "--summary")[1], b"cpus 8/8 gpus 0/1 running 2 queued 0\n")
+            # Lowered below what runs: running jobs go on, nothing new starts
+            # until enough of them end.
+            q.set_cpus("2")
+            late = q.start("late", 1)
+            q.wait_rows(3)
+            self.assertEqual(q.call("ls", "--summary")[1], b"cpus 4/2 gpus 0/1 running 2 queued 1\n")
+            q.release("small")
+            self.assertEqual(small.wait(timeout=3), 0)
+            time.sleep(0.3)
+            self.assertEqual(q.rows(), [(1, "running"), (3, "queued")])
+            q.release("big")
+            self.assertEqual(big.wait(timeout=3), 0)
+            q.pids("late")
+            q.release("late")
+            self.assertEqual(late.wait(timeout=3), 0)
 
     def test_socket_errors_and_legacy_environment(self):
         with Queue() as q:
@@ -1484,7 +1529,7 @@ class VisibilityOnlyTests(unittest.TestCase):
                            "ls     0 if it listed a job, 1 if it listed none"):
                 self.assertIn(phrase, text)
             self.assertLessEqual(max(map(len, text.splitlines())), 100)
-            self.assertEqual(q.call("version")[1], b"junban 0.5.0 (based on task-spooler 1.0.4)\n")
+            self.assertEqual(q.call("version")[1], b"junban 0.6.0 (based on task-spooler 1.0.4)\n")
             self.assertEqual(q.call("ls", "--summary"), (0, b"cpus 0/4 gpus 0/1 running 0 queued 0\n", b""))
             for args in (["--summary", "-a"], ["-a", "-a"], ["--summary", "--summary"]):
                 self.own_failure(q.call("ls", *args))
@@ -1653,7 +1698,7 @@ class VisibilityOnlyTests(unittest.TestCase):
             # Errors before queuing still go to the caller.
             self.own_failure(q.call("run", "--detach", "--detach", "-e", "1m", "true"))
             self.own_failure(q.call("run", "--detach"))
-            self.own_failure(q.call("run", "--detach", "-e", "1m", "-c", "3", "true"), "CPUs")
+            self.own_failure(q.call("run", "--detach", "-e", "1m", "-g", "2", "true"), "GPUs")
             (q.path / "sub").mkdir()
             env = dict(q.env, JUNBAN_SOCKET="../s")
             code, out, err = q.call("run", "--detach", "-e", "1m", "-c", "1", "pwd", cwd=q.path / "sub", env=env)

@@ -348,7 +348,7 @@ static void card(const struct Job_view *v, int section, int width, int id_width,
     timing(&r, v, section, time_end);
     if (section != 2) {
         pad_to(&r, r.columns + 2 > time_end + 2 ? r.columns + 2 : time_end + 2);
-        if (v->unspecified) snprintf(text, sizeof(text), "cpus all");
+        if (v->all) snprintf(text, sizeof(text), "cpus all");
         else snprintf(text, sizeof(text), "cpus %d", v->cpus);
         put(&r, CPU_COLOUR, text);
         if (v->gpus) {

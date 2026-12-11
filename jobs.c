@@ -15,15 +15,42 @@
 #include <math.h>
 #include "main.h"
 
-/* Slot accounting. junban treats the GPU as one device a job uses alone;
+static struct Job *firstjob = 0;
+
+/* The totals. The server sets max_slots, the CPUs, from total_cpus()
+ * whenever it wakes. junban treats the GPU as one device a job uses alone;
  * it does not assign devices, so it never counts more than one. */
-int busy_slots = 0;
 int max_slots = 1;
-int busy_gpus = 0;
 int max_gpus = 1;
 
+/* A job without -c asks for every CPU. No job takes more than the total,
+ * so one that asks for at least that much takes them all and runs alone.
+ * What a job takes is worked out from the total each time, never stored,
+ * so a new total applies to every job, running or queued, at once. */
+int job_takes_all(const struct Job *job)
+{
+    return job->cpus_unspecified || job->num_slots > max_slots;
+}
+
+int job_cpus(const struct Job *job)
+{
+    return job_takes_all(job) ? max_slots : job->num_slots;
+}
+
+/* What the running jobs take. This may exceed a lowered total until enough
+ * of them end. */
+static void in_use(int *cpus, int *gpus)
+{
+    const struct Job *p;
+    *cpus = *gpus = 0;
+    for (p = firstjob; p; p = p->next)
+        if (p->state == RUNNING) {
+            *cpus += job_cpus(p);
+            *gpus += p->num_gpus;
+        }
+}
+
 /* Globals */
-static struct Job *firstjob = 0;
 static struct Job *first_finished_job = 0;
 static int jobids = 0;
 int max_jobs;
@@ -243,7 +270,7 @@ int s_newjob(int s, struct msg *m)
     p->planned = 0;
     p->late = 0;
     p->gpu_passed = 0;
-    p->num_slots = p->cpus_unspecified ? max_slots : m->u.newjob.num_slots;
+    p->num_slots = m->u.newjob.num_slots;
     p->num_gpus = m->u.newjob.num_gpus;
     p->pid = 0;
     p->kill_requested = 0;
@@ -368,7 +395,7 @@ static int build_order_for(struct Job ***out, const struct Job *skip,
         int place = i;
         for (int j = i - 1; j >= 0; --j) {
             if (order[j]->num_gpus > 0 || vpassed[j] ||
-                order[j]->num_slots > max_slots - order[i]->num_slots)
+                job_cpus(order[j]) > max_slots - job_cpus(order[i]))
                 break;
             place = j;
         }
@@ -438,14 +465,16 @@ static void plan_take(struct Plan *pl, double start, double run, int cpus, int g
 static void plan_running(struct Plan *pl, double now, const struct Job *starting)
 {
     const struct Job *p;
+    int cpus, gpus;
+    in_use(&cpus, &gpus);
     pl->n = 0;
-    plan_insert(pl, 0, (struct Step){now, max_slots - busy_slots, max_gpus - busy_gpus});
+    plan_insert(pl, 0, (struct Step){now, max_slots - cpus, max_gpus - gpus});
     for (p = firstjob; p; p = p->next) {
         if (p->state != RUNNING) continue;
-        plan_take(pl, expected_end(p, now), INFINITY, -p->num_slots, -p->num_gpus);
+        plan_take(pl, expected_end(p, now), INFINITY, -job_cpus(p), -p->num_gpus);
     }
     if (starting)
-        plan_take(pl, now, job_length(starting), starting->num_slots, starting->num_gpus);
+        plan_take(pl, now, job_length(starting), job_cpus(starting), starting->num_gpus);
 }
 
 static double plan_fit(const struct Plan *pl, const struct Job *job)
@@ -454,7 +483,7 @@ static double plan_fit(const struct Plan *pl, const struct Job *job)
     int i, j;
     for (i = 0; i < pl->n; i = j + 1) {
         for (j = i; j < pl->n && pl->step[j].at < pl->step[i].at + run; ++j)
-            if (pl->step[j].cpus < job->num_slots || pl->step[j].gpus < job->num_gpus) break;
+            if (pl->step[j].cpus < job_cpus(job) || pl->step[j].gpus < job->num_gpus) break;
         if (j == pl->n || pl->step[j].at >= pl->step[i].at + run) return pl->step[i].at;
     }
     return INFINITY;
@@ -470,21 +499,24 @@ static int plan_waiting(struct Plan *pl, struct Job *const *order, int nq, int c
             p->late = start > p->planned ? start - p->planned : 0;
             if (p->late > 0 && p->delayed + p->late > slack(p) + 1e-9) return 0;
         }
-        plan_take(pl, start, job_length(p), p->num_slots, p->num_gpus);
+        plan_take(pl, start, job_length(p), job_cpus(p), p->num_gpus);
     }
     return 1;
 }
 
 int next_run_job(void)
 {
-    int free_cpus = max_slots - busy_slots, free_gpus = max_gpus - busy_gpus;
+    int free_cpus, free_gpus;
     double now = looked_at = monotime();
     struct Job **order = NULL, **cand = NULL, *chosen = NULL, *mark = NULL;
     int nq = build_order(&order), cand_nq = 0, chosen_pos = -1;
     struct Plan pl = {0};
+    in_use(&free_cpus, &free_gpus);
+    free_cpus = max_slots - free_cpus;
+    free_gpus = max_gpus - free_gpus;
     for (int i = 0; i < nq && !chosen; ++i) {
         struct Job *p = order[i], *extra;
-        if (p->num_slots > free_cpus || p->num_gpus > free_gpus) continue;
+        if (job_cpus(p) > free_cpus || p->num_gpus > free_gpus) continue;
         extra = passed_behind(order, nq, i);
         if (i == 0) {
             chosen = p;
@@ -519,26 +551,27 @@ int next_run_job(void)
     if (mark) mark->gpu_passed = 1;
     free(cand);
     free(order);
-    busy_slots += chosen->num_slots;
-    busy_gpus += chosen->num_gpus;
     return chosen->jobid;
 }
 
 static void shortage(const struct Job *job, struct Job *const *order, int nq,
                      int *ahead, int *short_cpus, int *short_gpus)
 {
-    int free_cpus = max_slots - busy_slots, free_gpus = max_gpus - busy_gpus;
+    int free_cpus, free_gpus;
     const struct Job *p;
     int count = 0;
+    in_use(&free_cpus, &free_gpus);
+    free_cpus = max_slots - free_cpus;
+    free_gpus = max_gpus - free_gpus;
     for (p = firstjob; p; p = p->next)
         if (p->state == RUNNING) ++count;
     for (int i = 0; i < nq && order[i] != job; ++i) {
         ++count;
-        free_cpus = free_cpus > order[i]->num_slots ? free_cpus - order[i]->num_slots : 0;
+        free_cpus = free_cpus > job_cpus(order[i]) ? free_cpus - job_cpus(order[i]) : 0;
         free_gpus = free_gpus > order[i]->num_gpus ? free_gpus - order[i]->num_gpus : 0;
     }
     *ahead = count;
-    *short_cpus = job->num_slots > free_cpus;
+    *short_cpus = job_cpus(job) > free_cpus;
     *short_gpus = job->num_gpus > free_gpus;
 }
 
@@ -648,11 +681,6 @@ void job_finished(const struct Result *result, int jobid)
     /* The job may be not only in running state, but also in other states, as
      * we call this to clean up the jobs list in case of the client closing the
      * connection. */
-    if (p->state == RUNNING) {
-        busy_slots = busy_slots - p->num_slots;
-        busy_gpus = busy_gpus - p->num_gpus;
-    }
-
     p->state = FINISHED;
     p->result = *result;
     p->finished_at = monotime();
@@ -810,18 +838,6 @@ void s_send_runjob(int s, int jobid)
     m.type = RUNJOB;
 
     send_msg(s, &m);
-}
-
-/* jobid is input/output. If the input is -1, it's changed to the jobid
- * removed */
-/* Don't complain, if the socket doesn't exist */
-/* This is called when a job finishes */
-void s_set_max_slots(int new_max_slots)
-{
-    if (new_max_slots > 0)
-        max_slots = new_max_slots;
-    else
-        warning("Received new_max_slots=%i", new_max_slots);
 }
 
 void s_get_max_slots(int s)
@@ -984,11 +1000,15 @@ static struct Job *get_list(FILE *f)
     return first;
 }
 
+/* The CPUs and GPUs in use stay in the layout, which 0.4.0 defined, so
+ * the server can switch between versions; they are worked out again. */
 void s_save_jobs(FILE *f)
 {
+    int cpus, gpus;
+    in_use(&cpus, &gpus);
     live_put(f, &jobids, sizeof(jobids));
-    live_put(f, &busy_slots, sizeof(busy_slots));
-    live_put(f, &busy_gpus, sizeof(busy_gpus));
+    live_put(f, &cpus, sizeof(cpus));
+    live_put(f, &gpus, sizeof(gpus));
     live_put(f, &max_slots, sizeof(max_slots));
     live_put(f, &max_gpus, sizeof(max_gpus));
     put_list(f, firstjob);
@@ -997,9 +1017,10 @@ void s_save_jobs(FILE *f)
 
 void s_load_jobs(FILE *f)
 {
+    int in_use_cpus, in_use_gpus;
     live_get(f, &jobids, sizeof(jobids));
-    live_get(f, &busy_slots, sizeof(busy_slots));
-    live_get(f, &busy_gpus, sizeof(busy_gpus));
+    live_get(f, &in_use_cpus, sizeof(in_use_cpus));
+    live_get(f, &in_use_gpus, sizeof(in_use_gpus));
     live_get(f, &max_slots, sizeof(max_slots));
     live_get(f, &max_gpus, sizeof(max_gpus));
     firstjob = get_list(f);

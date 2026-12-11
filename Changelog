@@ -6,6 +6,33 @@ agent-readable listings and wait notifications, a terminal watch view, and macOS
 idle-sleep prevention. Removed the old command-line interface and obsolete
 packaging, output capture, mail, dependencies, and queue-reordering features.
 
+v0.6.0 (the owner sets the CPU total):
+ - junban hands out as many CPUs as the number in ~/.config/junban/cpus
+   ($XDG_CONFIG_HOME/junban/cpus when set), or the logical CPU count when
+   the file is missing or holds no number from 1 to 1000000. On a machine
+   with hyper-threading, jobs that share cache and memory can do more at
+   one job per core than at one per thread.
+ - Why a file that only the server reads: the total belongs to the
+   machine, not to whoever happens to start the server, so no caller's
+   environment can change it; it survives restarts; and the server reads
+   it at every wake, so a change applies at the next junban command
+   without a restart, a new command or a protocol change. A file that
+   holds no valid number counts as no file, and ls --summary shows the
+   total in use. The undocumented JUNBAN_SLOTS is gone.
+ - Why worked out each time: a job takes min(-c, total) CPUs, and a job
+   without -c asks for unlimited CPUs. What jobs take and what is in use
+   are computed from the current total, never stored, so a change applies
+   to running and queued jobs alike, and a job without -c keeps every CPU
+   and runs alone whatever the total becomes. Running jobs are never
+   stopped; after the total is lowered, new jobs wait until enough end.
+ - A -c above the total no longer fails: like a job without -c, the job
+   takes every CPU and runs alone, so callers need not know the total,
+   and a job queued before the total was lowered can still run. ls shows
+   it as cpus=all(N). -g above the GPU total still fails, as no wait
+   could give it a second GPU.
+ - Live upgrade and wire protocol remain compatible with 0.5.0, so a
+   running 0.5.0 server switches in place, keeping its jobs.
+
 v0.5.0 (required estimates and slack-based scheduling):
  - --estimate (-e) is now required for junban run, so every job has a finite
    expected duration in scheduling plans. Rough magnitudes such as -e 10m or

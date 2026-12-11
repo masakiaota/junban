@@ -153,9 +153,9 @@ void job_view(const struct Job *job, struct Job_view *view)
     memset(view, 0, sizeof(*view));
     view->jobid = job->jobid;
     view->state = job->state;
-    view->cpus = job->num_slots;
+    view->cpus = job_cpus(job);
     view->gpus = job->num_gpus;
-    view->unspecified = job->cpus_unspecified;
+    view->all = job_takes_all(job);
     view->killed = job->kill_requested;
     view->client_lost = job->client_lost;
     view->status = job->result.errorlevel;
@@ -173,7 +173,7 @@ void job_view(const struct Job *job, struct Job_view *view)
 
 void view_cpus(const struct Job_view *view, char *dst, size_t size)
 {
-    if (view->unspecified) snprintf(dst, size, "all(%d)", view->cpus);
+    if (view->all) snprintf(dst, size, "all(%d)", view->cpus);
     else snprintf(dst, size, "%d", view->cpus);
 }
 
